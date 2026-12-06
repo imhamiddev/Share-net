@@ -160,7 +160,7 @@ component Orb inherits Rectangle {
         viewbox-height: 24;
         commands: "M12 2.8 L12 11.2 M6.3 6.3 A8 8 0 1 0 17.7 6.3";
         stroke: root.on ? #FFFFFF : #B9AFA5;
-        stroke-width: 2.2;
+        stroke-width: 6.4px;
         stroke-line-cap: round;
         fill: transparent;
     }
@@ -174,7 +174,7 @@ component Orb inherits Rectangle {
         commands: "M " + (125 + 96 * Math.cos(root.a0)) + " " + (125 + 96 * Math.sin(root.a0))
             + " A 96 96 0 1 1 " + (125 + 96 * Math.cos(root.a1)) + " " + (125 + 96 * Math.sin(root.a1));
         stroke: Palette.acc;
-        stroke-width: 3.5;
+        stroke-width: 3.5px;
         stroke-line-cap: round;
         fill: transparent;
         opacity: root.busy ? 1.0 : 0.0;
@@ -195,8 +195,8 @@ component Orb inherits Rectangle {
 export component MainWindow inherits Window {
     title: "ShareNet";
     icon: @image-url("../../assets/icon.png");
-    width: 420px;
-    height: 700px;
+    preferred-width: 420px;
+    preferred-height: 700px;
     min-width: 420px;
     max-width: 420px;
     min-height: 700px;
@@ -286,7 +286,7 @@ export component MainWindow inherits Window {
                         viewbox-height: 24;
                         commands: "M12 3.5 L12 11.5 M7 6.6 A7 7 0 1 0 17 6.6";
                         stroke: white;
-                        stroke-width: 2.4;
+                        stroke-width: 1.9px;
                         stroke-line-cap: round;
                         fill: transparent;
                     }
@@ -579,6 +579,7 @@ export component MainWindow inherits Window {
         }
         Rectangle {
             width: 340px;
+            height: 252px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: white;
@@ -588,6 +589,7 @@ export component MainWindow inherits Window {
                 padding: 22px;
                 padding-top: 26px;
                 spacing: 8px;
+                alignment: start;
                 Text {
                     text: "از ShareNet خارج می‌شی؟";
                     font-size: 18px;
