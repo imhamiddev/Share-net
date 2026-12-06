@@ -6,9 +6,9 @@
 
 **اینترنت و VPN گوشی، روی کل کامپیوتر؛ فقط با یک کابل USB**
 
-<a href="https://github.com/imhamiddev/Share-net/releases/latest/download/ShareNet-Windows-Setup.exe"><img src="https://img.shields.io/badge/دانلود_برای_ویندوز-000000?style=for-the-badge&logo=windows11&logoColor=white" alt="Download for Windows" /></a>
+<a href="https://github.com/imhamiddev/Share-net/releases/latest/download/ShareNet-Windows-Setup.exe"><img src="https://img.shields.io/badge/Download_for-Windows-000000?style=for-the-badge&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCI%2BPHBhdGggZmlsbD0id2hpdGUiIGQ9Ik0wIDMuNUw5LjggMi4yVjExLjVIMHpNMTAuOSAyTDI0IDBWMTEuNUgxMC45ek0wIDEyLjVIOS44VjIxLjhMMCAyMC41ek0xMC45IDEyLjVIMjRWMjRMMTAuOSAyMnoiLz48L3N2Zz4%3D" alt="Download for Windows" /></a>
 &nbsp;
-<a href="https://github.com/imhamiddev/Share-net/releases/latest/download/ShareNet-Android.apk"><img src="https://img.shields.io/badge/دانلود_برای_اندروید-000000?style=for-the-badge&logo=android&logoColor=white" alt="Download for Android" /></a>
+<a href="https://github.com/imhamiddev/Share-net/releases/latest/download/ShareNet-Android.apk"><img src="https://img.shields.io/badge/Download_for-Android-000000?style=for-the-badge&logo=android&logoColor=white" alt="Download for Android" /></a>
 
 </div>
 
