@@ -21,6 +21,12 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
+      - name: Version from the release tag
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF_NAME#v}"; else V="1.0.0"; fi
+          IFS=. read -r MA MI PA <<< "${V%%-*}"
+          echo "APP_VERSION=$V" >> "$GITHUB_ENV"
+          echo "APP_VERSION_CODE=$(( ${MA:-1}*10000 + ${MI:-0}*100 + ${PA:-0} ))" >> "$GITHUB_ENV"
       - name: Decode signing key (secret)
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
@@ -45,6 +51,15 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Version from the release tag
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $v = $env:GITHUB_REF_NAME.TrimStart("v")
+            (Get-Content desktop/Cargo.toml) -replace '^version\s*=\s*"[^"]+"', "version = `"$v`"" | Set-Content desktop/Cargo.toml
+            Select-String -Path desktop/Cargo.toml -Pattern '^version'
+          }
 
       - uses: actions/download-artifact@v4
         with:

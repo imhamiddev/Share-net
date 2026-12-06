@@ -11,8 +11,8 @@ android {
         applicationId = "dev.imhamiddev.sharenet"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = (System.getenv("APP_VERSION_CODE") ?: "1").toInt()
+        versionName = System.getenv("APP_VERSION") ?: "1.0.0"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

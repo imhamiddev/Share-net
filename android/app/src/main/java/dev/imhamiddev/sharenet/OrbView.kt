@@ -17,13 +17,13 @@ import android.view.animation.OvershootInterpolator
 import kotlin.math.min
 
 /** The big round power button: breathing rings, colour morph and a press / bounce feel. */
-class OrbView(context: Context) : View(context) {
+class OrbView(context: Context, private val dark: Boolean = false) : View(context) {
 
     private val orange = Color.parseColor("#FF7A1A")
     private val orangeHi = Color.parseColor("#FFA040")
     private val orangeLo = Color.parseColor("#FF6200")
-    private val offFill = Color.parseColor("#F4EFEA")
-    private val offIcon = Color.parseColor("#B9AFA5")
+    private val offFill = Color.parseColor(if (dark) "#2C2118" else "#FFF1E5")
+    private val offIcon = orange // the power icon is orange in both states (white on the orange disc when on)
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val argb = ArgbEvaluator()

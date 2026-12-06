@@ -1,10 +1,10 @@
 ; ShareNet installer (Windows 10/11, 64-bit) - fully offline.
 ; adb, Wintun, the tunnel and the phone APK are all inside this file. Nothing is downloaded while
 ; installing. The app itself is a native Slint program: no WebView2 or other runtime is needed.
-; Build: ISCC.exe /DAppVersion=1.1.0 ShareNet.iss   (expects ..\build\stage)
+; Build: ISCC.exe /DAppVersion=1.0.0 ShareNet.iss   (expects ..\build\stage)
 
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.0.0"
 #endif
 
 [Setup]

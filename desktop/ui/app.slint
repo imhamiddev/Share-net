@@ -1,15 +1,27 @@
 import "fonts/Vazirmatn-Regular.ttf";
 import "fonts/Vazirmatn-Bold.ttf";
 
-global Palette {
-    out property <color> card: #FFF6EE;
-    out property <color> line: #F6E4D4;
-    out property <color> text: #1F2330;
-    out property <color> mute: #7C8190;
-    out property <color> dim: #A9ADB8;
+global Pal {
+    in-out property <bool> dark: false;
+    out property <color> bg: dark ? #14100D : #FFFFFF;
+    out property <color> surface: dark ? #1D1713 : #FFFFFF;
+    out property <color> card: dark ? #241B14 : #FFF6EE;
+    out property <color> line: dark ? #3A2A1D : #F6E4D4;
+    out property <color> text: dark ? #F5EFE9 : #1F2330;
+    out property <color> mute: dark ? #A89F96 : #7C8190;
+    out property <color> dim: dark ? #7D756D : #A9ADB8;
+    out property <color> step-text: dark ? #D9D0C7 : #4A4F5E;
     out property <color> acc: #FF7A1A;
     out property <color> lo: #FF6200;
-    out property <color> soft: #FFE9D6;
+    out property <color> soft: dark ? #3D2616 : #FFE9D6;
+    out property <color> soft-hi: dark ? #50301B : #FFDDC0;
+    out property <color> off-fill: dark ? #2C2118 : #FFF1E5;
+    out property <color> orb-border: dark ? #FFFFFF14 : #FFFFFFB3;
+    out property <color> dot-off: dark ? #5A4E44 : #CFC7BF;
+    out property <color> err-bg: dark ? #3A1D17 : #FFF0EC;
+    out property <color> err-line: dark ? #5E2E24 : #FAD4CB;
+    out property <color> err-text: dark ? #FF9C8A : #B3341F;
+    out property <color> info-text: dark ? #FFB878 : #9A4A06;
 }
 
 component PrimaryButton inherits Rectangle {
@@ -43,15 +55,15 @@ component GhostButton inherits Rectangle {
     height: 46px;
     border-radius: 16px;
     border-width: 1px;
-    border-color: Palette.line;
-    background: ta.has-hover ? Palette.card : transparent;
+    border-color: Pal.line;
+    background: ta.has-hover ? Pal.card : transparent;
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
     Text {
         text: root.text;
-        color: Palette.mute;
+        color: Pal.mute;
         font-size: 14px;
         font-weight: 700;
         horizontal-alignment: center;
@@ -66,7 +78,7 @@ component SoftButton inherits Rectangle {
     height: 32px;
     width: 96px;
     border-radius: 12px;
-    background: ta.has-hover ? #FFDDC0 : Palette.soft;
+    background: ta.has-hover ? Pal.soft-hi : Pal.soft;
     opacity: root.enabled ? 1.0 : 0.55;
     ta := TouchArea {
         enabled: root.enabled;
@@ -75,7 +87,7 @@ component SoftButton inherits Rectangle {
     }
     Text {
         text: root.text;
-        color: Palette.lo;
+        color: Pal.lo;
         font-size: 12.5px;
         font-weight: 700;
         horizontal-alignment: center;
@@ -104,7 +116,7 @@ component Orb inherits Rectangle {
         y: (parent.height - self.height) / 2;
         border-radius: self.width / 2;
         border-width: 1.5px;
-        border-color: Palette.acc.with-alpha((root.on ? 0.42 : 0.16) * (1 - root.p1));
+        border-color: Pal.acc.with-alpha((root.on ? 0.42 : 0.16) * (1 - root.p1));
     }
     Rectangle {
         width: 176px * (1 + 0.6 * root.p2);
@@ -113,7 +125,7 @@ component Orb inherits Rectangle {
         y: (parent.height - self.height) / 2;
         border-radius: self.width / 2;
         border-width: 1.5px;
-        border-color: Palette.acc.with-alpha((root.on ? 0.42 : 0.16) * (1 - root.p2));
+        border-color: Pal.acc.with-alpha((root.on ? 0.42 : 0.16) * (1 - root.p2));
     }
 
     // soft glow when connected
@@ -135,9 +147,9 @@ component Orb inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         border-radius: 88px;
-        background: #F4EFEA;
+        background: Pal.off-fill;
         border-width: 1px;
-        border-color: #FFFFFFB3;
+        border-color: Pal.orb-border;
     }
     Rectangle {
         width: 176px;
@@ -159,7 +171,7 @@ component Orb inherits Rectangle {
         viewbox-width: 24;
         viewbox-height: 24;
         commands: "M12 2.8 L12 11.2 M6.3 6.3 A8 8 0 1 0 17.7 6.3";
-        stroke: root.on ? #FFFFFF : #B9AFA5;
+        stroke: root.on ? #FFFFFF : Pal.acc; // the power icon is orange when off
         stroke-width: 6.4px;
         stroke-line-cap: round;
         fill: transparent;
@@ -173,7 +185,7 @@ component Orb inherits Rectangle {
         viewbox-height: 250;
         commands: "M " + (125 + 96 * Math.cos(root.a0)) + " " + (125 + 96 * Math.sin(root.a0))
             + " A 96 96 0 1 1 " + (125 + 96 * Math.cos(root.a1)) + " " + (125 + 96 * Math.sin(root.a1));
-        stroke: Palette.acc;
+        stroke: Pal.acc;
         stroke-width: 3.5px;
         stroke-line-cap: round;
         fill: transparent;
@@ -197,11 +209,9 @@ export component MainWindow inherits Window {
     icon: @image-url("../../assets/icon.png");
     preferred-width: 420px;
     preferred-height: 700px;
-    min-width: 420px;
-    max-width: 420px;
-    min-height: 700px;
-    max-height: 700px;
-    background: #FFFFFF;
+    min-width: 360px;
+    min-height: 580px;
+    background: Pal.bg;
     default-font-family: "Vazirmatn";
     default-font-size: 14px;
 
@@ -233,6 +243,11 @@ export component MainWindow inherits Window {
     in-out property <string> modal-text: "";
     in-out property <string> modal-ok-text: "بستن برنامه";
 
+    in-out property <bool> dark: false;
+    callback theme-toggled();
+    changed dark => { Pal.dark = root.dark; }
+    init => { Pal.dark = root.dark; }
+
     callback orb-clicked();
     callback recheck-clicked();
     callback install-clicked();
@@ -249,6 +264,36 @@ export component MainWindow inherits Window {
                 return accept;
             }
             return reject;
+        }
+    }
+
+    // light / dark switch (orange sun or moon)
+    Rectangle {
+        x: 12px;
+        y: 16px;
+        width: 40px;
+        height: 40px;
+        border-radius: 20px;
+        background: sw.has-hover ? Pal.soft : transparent;
+        Path {
+            width: 22px;
+            height: 22px;
+            x: 9px;
+            y: 9px;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            commands: root.dark
+                ? "M12 8 A4 4 0 1 0 12 16 A4 4 0 1 0 12 8 Z M12 1.8 L12 4.2 M12 19.8 L12 22.2 M1.8 12 L4.2 12 M19.8 12 L22.2 12 M4.8 4.8 L6.5 6.5 M17.5 17.5 L19.2 19.2 M4.8 19.2 L6.5 17.5 M17.5 6.5 L19.2 4.8"
+                : "M20.5 14.5 A8.5 8.5 0 1 1 9.5 3.5 A7 7 0 0 0 20.5 14.5 Z";
+            fill: Pal.acc;
+            stroke: Pal.acc;
+            stroke-width: root.dark ? 2px : 0.6px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+        }
+        sw := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.theme-toggled(); }
         }
     }
 
@@ -295,13 +340,13 @@ export component MainWindow inherits Window {
                     text: "ShareNet";
                     font-size: 22px;
                     font-weight: 700;
-                    color: Palette.text;
+                    color: Pal.text;
                     vertical-alignment: center;
                 }
             }
             Text {
-                text: "اینترنت گوشی، روی کل کامپیوتر";
-                color: Palette.mute;
+                text: "\u{200F}" + "اینترنت گوشی، روی کل کامپیوتر";
+                color: Pal.mute;
                 font-size: 13px;
                 horizontal-alignment: center;
             }
@@ -312,9 +357,9 @@ export component MainWindow inherits Window {
             padding-top: 14px;
             Rectangle {
                 height: 50px;
-                background: Palette.card;
+                background: Pal.card;
                 border-width: 1px;
-                border-color: Palette.line;
+                border-color: Pal.line;
                 border-radius: 16px;
                 HorizontalLayout {
                     padding-left: 10px;
@@ -323,14 +368,14 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         alignment: center;
                         SoftButton {
-                            text: "بروزرسانی";
+                            text: "\u{200F}" + "بروزرسانی";
                             enabled: !root.busy;
                             clicked => { root.update-clicked(); }
                         }
                     }
                     Text {
-                        text: root.update-text;
-                        color: Palette.text;
+                        text: "\u{200F}" + root.update-text;
+                        color: Pal.text;
                         font-size: 13px;
                         font-weight: 700;
                         vertical-alignment: center;
@@ -355,17 +400,17 @@ export component MainWindow inherits Window {
                     }
                 }
                 Text {
-                    text: root.title-text;
+                    text: "\u{200F}" + root.title-text;
                     font-size: 28px;
                     font-weight: 700;
-                    color: root.connected ? Palette.lo : Palette.text;
+                    color: root.connected ? Pal.lo : Pal.text;
                     horizontal-alignment: center;
                 }
                 HorizontalLayout {
                     alignment: center;
                     Text {
-                        text: root.sub-text;
-                        color: Palette.mute;
+                        text: "\u{200F}" + root.sub-text;
+                        color: Pal.mute;
                         font-size: 14px;
                         wrap: word-wrap;
                         horizontal-alignment: center;
@@ -377,9 +422,9 @@ export component MainWindow inherits Window {
                     padding-top: 16px;
                     Rectangle {
                         height: 38px;
-                        background: Palette.card;
+                        background: Pal.card;
                         border-width: 1px;
-                        border-color: Palette.line;
+                        border-color: Pal.line;
                         border-radius: 19px;
                         HorizontalLayout {
                             padding-left: 20px;
@@ -387,14 +432,14 @@ export component MainWindow inherits Window {
                             spacing: 12px;
                             Text {
                                 text: root.ip-text;
-                                color: Palette.lo;
+                                color: Pal.lo;
                                 font-size: 15px;
                                 font-weight: 700;
                                 vertical-alignment: center;
                             }
                             Text {
-                                text: "آیپی تو";
-                                color: Palette.mute;
+                                text: "\u{200F}" + "آیپی تو";
+                                color: Pal.mute;
                                 font-size: 12.5px;
                                 vertical-alignment: center;
                             }
@@ -412,29 +457,29 @@ export component MainWindow inherits Window {
                         width: 74px;
                         height: 74px;
                         border-radius: 37px;
-                        background: Palette.soft;
+                        background: Pal.soft;
                         Text {
                             text: root.gate-icon;
                             font-size: 34px;
                             font-weight: 700;
-                            color: Palette.lo;
+                            color: Pal.lo;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
                     }
                 }
                 Text {
-                    text: root.gate-title;
+                    text: "\u{200F}" + root.gate-title;
                     font-size: 20px;
                     font-weight: 700;
-                    color: Palette.text;
+                    color: Pal.text;
                     horizontal-alignment: center;
                 }
                 HorizontalLayout {
                     alignment: center;
                     Text {
-                        text: root.gate-text;
-                        color: Palette.mute;
+                        text: "\u{200F}" + root.gate-text;
+                        color: Pal.mute;
                         font-size: 13.5px;
                         wrap: word-wrap;
                         horizontal-alignment: center;
@@ -442,9 +487,9 @@ export component MainWindow inherits Window {
                     }
                 }
                 for step[i] in root.gate-steps : Rectangle {
-                    background: Palette.card;
+                    background: Pal.card;
                     border-width: 1px;
-                    border-color: Palette.line;
+                    border-color: Pal.line;
                     border-radius: 14px;
                     HorizontalLayout {
                         padding-left: 14px;
@@ -453,12 +498,12 @@ export component MainWindow inherits Window {
                         padding-bottom: 10px;
                         spacing: 11px;
                         Text {
-                            text: step;
+                            text: "\u{200F}" + step;
                             wrap: word-wrap;
                             horizontal-alignment: right;
                             vertical-alignment: center;
                             font-size: 13px;
-                            color: #4A4F5E;
+                            color: Pal.step-text;
                             horizontal-stretch: 1;
                         }
                         VerticalLayout {
@@ -484,17 +529,17 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     alignment: center;
                     if root.gate-kind == "no_device" || root.gate-kind == "unauthorized" : PrimaryButton {
-                        text: root.recheck-text;
+                        text: "\u{200F}" + root.recheck-text;
                         enabled: root.recheck-text == "یه بار دیگه چک کن";
                         clicked => { root.recheck-clicked(); }
                     }
                     if root.gate-kind == "no_app" : PrimaryButton {
-                        text: root.install-text;
+                        text: "\u{200F}" + root.install-text;
                         enabled: !root.busy;
                         clicked => { root.install-clicked(); }
                     }
                     if root.gate-kind == "admin" : PrimaryButton {
-                        text: "اجرا با دسترسی ادمین";
+                        text: "\u{200F}" + "اجرا با دسترسی ادمین";
                         clicked => { root.admin-clicked(); }
                     }
                 }
@@ -504,9 +549,9 @@ export component MainWindow inherits Window {
         // ---- phone card
         if root.view == 0 : Rectangle {
             height: 64px;
-            background: Palette.card;
+            background: Pal.card;
             border-width: 1px;
-            border-color: Palette.line;
+            border-color: Pal.line;
             border-radius: 18px;
             HorizontalLayout {
                 padding-left: 16px;
@@ -514,15 +559,15 @@ export component MainWindow inherits Window {
                 spacing: 13px;
                 Text {
                     text: root.phone-text;
-                    color: Palette.mute;
+                    color: Pal.mute;
                     font-size: 12px;
                     horizontal-alignment: left;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                 }
                 Text {
-                    text: "گوشی";
-                    color: Palette.text;
+                    text: "\u{200F}" + "گوشی";
+                    color: Pal.text;
                     font-size: 14px;
                     font-weight: 700;
                     vertical-alignment: center;
@@ -533,7 +578,7 @@ export component MainWindow inherits Window {
                         width: 10px;
                         height: 10px;
                         border-radius: 5px;
-                        background: root.dev-ok ? Palette.acc : #CFC7BF;
+                        background: root.dev-ok ? Pal.acc : Pal.dot-off;
                     }
                 }
             }
@@ -543,9 +588,9 @@ export component MainWindow inherits Window {
         if root.error-text != "" : VerticalLayout {
             padding-top: 12px;
             Rectangle {
-                background: root.error-info ? Palette.card : #FFF0EC;
+                background: root.error-info ? Pal.card : Pal.err-bg;
                 border-width: 1px;
-                border-color: root.error-info ? Palette.line : #FAD4CB;
+                border-color: root.error-info ? Pal.line : Pal.err-line;
                 border-radius: 14px;
                 HorizontalLayout {
                     padding-left: 14px;
@@ -553,10 +598,10 @@ export component MainWindow inherits Window {
                     padding-top: 10px;
                     padding-bottom: 10px;
                     Text {
-                        text: root.error-text;
+                        text: "\u{200F}" + root.error-text;
                         wrap: word-wrap;
                         font-size: 13px;
-                        color: root.error-info ? #9A4A06 : #B3341F;
+                        color: root.error-info ? Pal.info-text : Pal.err-text;
                         horizontal-alignment: right;
                     }
                 }
@@ -564,8 +609,8 @@ export component MainWindow inherits Window {
         }
 
         Text {
-            text: "USB debugging روشن باشه";
-            color: Palette.dim;
+            text: "\u{200F}" + "USB debugging روشن باشه";
+            color: Pal.dim;
             font-size: 11px;
             horizontal-alignment: center;
         }
@@ -582,7 +627,7 @@ export component MainWindow inherits Window {
             height: 252px;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            background: white;
+            background: Pal.surface;
             border-radius: 24px;
             TouchArea { }
             VerticalLayout {
@@ -591,26 +636,26 @@ export component MainWindow inherits Window {
                 spacing: 8px;
                 alignment: start;
                 Text {
-                    text: "از ShareNet خارج می‌شی؟";
+                    text: "\u{200F}" + "از ShareNet خارج می‌شی؟";
                     font-size: 18px;
                     font-weight: 700;
-                    color: Palette.text;
+                    color: Pal.text;
                     horizontal-alignment: center;
                 }
                 Text {
-                    text: root.modal-text;
+                    text: "\u{200F}" + root.modal-text;
                     wrap: word-wrap;
-                    color: Palette.mute;
+                    color: Pal.mute;
                     font-size: 13.5px;
                     horizontal-alignment: center;
                 }
                 Rectangle { height: 8px; }
                 PrimaryButton {
-                    text: root.modal-ok-text;
+                    text: "\u{200F}" + root.modal-ok-text;
                     clicked => { root.modal-ok(); }
                 }
                 GhostButton {
-                    text: "لغو";
+                    text: "\u{200F}" + "لغو";
                     clicked => { root.modal-cancel(); }
                 }
             }

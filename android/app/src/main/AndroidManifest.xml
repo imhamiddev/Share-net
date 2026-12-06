@@ -37,6 +37,11 @@
             </intent-filter>
         </receiver>
 
+        <!-- receives the result of the in-app update install (PackageInstaller session) -->
+        <receiver
+            android:name=".InstallReceiver"
+            android:exported="false" />
+
         <service
             android:name=".ProxyService"
             android:exported="false"

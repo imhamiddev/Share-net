@@ -2,11 +2,9 @@ package dev.imhamiddev.sharenet
 
 import android.Manifest
 import android.app.Activity
-import android.app.DownloadManager
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
+import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -36,10 +34,16 @@ class MainActivity : Activity() {
     private val cOrange = Color.parseColor("#FF7A1A")
     private val cOrangeHi = Color.parseColor("#FFA040")
     private val cOrangeLo = Color.parseColor("#FF6200")
-    private val cText = Color.parseColor("#1F2330")
-    private val cMute = Color.parseColor("#7C8190")
-    private val cCard = Color.parseColor("#FFF6EE")
-    private val cLine = Color.parseColor("#F6E4D4")
+    // theme colours: set in applyTheme() (light / dark)
+    private var dark = false
+    private var cBg = Color.WHITE
+    private var cSurface = Color.WHITE
+    private var cText = Color.parseColor("#1F2330")
+    private var cMute = Color.parseColor("#7C8190")
+    private var cDim = Color.parseColor("#A0A4B0")
+    private var cCard = Color.parseColor("#FFF6EE")
+    private var cLine = Color.parseColor("#F6E4D4")
+    private var cSoft = Color.parseColor("#FFE9D6")
 
     private lateinit var orb: OrbView
     private lateinit var titleView: TextView
@@ -56,31 +60,36 @@ class MainActivity : Activity() {
     private lateinit var statUp: TextView
     private lateinit var statConn: TextView
 
-    private var downloadId = -1L
+    private var updating = false
     private var lastRunning: Boolean? = null
     private var lastGate: Boolean? = null
 
-    private val downloadReceiver = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context, intent: Intent) {
-            val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
-            if (id != downloadId) return
-            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            val uri = dm.getUriForDownloadedFile(id) ?: run {
-                Toast.makeText(ctx, "دانلود نشد، دوباره امتحان کن", Toast.LENGTH_LONG).show(); return
-            }
-            startActivity(
-                Intent(Intent.ACTION_VIEW)
-                    .setDataAndType(uri, "application/vnd.android.package-archive")
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-        }
-    }
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
             refresh()
             handler.postDelayed(this, 1000)
         }
+    }
+
+    private fun applyTheme() {
+        val pref = getSharedPreferences("ui", Context.MODE_PRIVATE).getInt("theme", 0) // 0 auto, 1 light, 2 dark
+        val sysDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        dark = when (pref) { 1 -> false; 2 -> true; else -> sysDark }
+        if (dark) {
+            cBg = Color.parseColor("#14100D"); cSurface = Color.parseColor("#1D1713")
+            cText = Color.parseColor("#F5EFE9"); cMute = Color.parseColor("#A89F96"); cDim = Color.parseColor("#7D756D")
+            cCard = Color.parseColor("#241B14"); cLine = Color.parseColor("#3A2A1D"); cSoft = Color.parseColor("#3D2616")
+        } else {
+            cBg = Color.WHITE; cSurface = Color.WHITE
+            cText = Color.parseColor("#1F2330"); cMute = Color.parseColor("#7C8190"); cDim = Color.parseColor("#A0A4B0")
+            cCard = Color.parseColor("#FFF6EE"); cLine = Color.parseColor("#F6E4D4"); cSoft = Color.parseColor("#FFE9D6")
+        }
+    }
+
+    private fun toggleTheme() {
+        getSharedPreferences("ui", Context.MODE_PRIVATE).edit().putInt("theme", if (dark) 1 else 2).apply()
+        recreate()
     }
 
     // ------------------------------------------------------------------ helpers
@@ -132,7 +141,7 @@ class MainActivity : Activity() {
 
     private fun softButton(text: String, onClick: () -> Unit): TextView =
         label(text, 13f, cOrangeLo, bold = true).apply {
-            background = rounded(Color.parseColor("#FFE9D6"), 12)
+            background = rounded(cSoft, 12)
             setPadding(dp(14), dp(8), dp(14), dp(8))
             isClickable = true
             setOnClickListener { onClick() }
@@ -171,17 +180,25 @@ class MainActivity : Activity() {
     }
 
     private fun applyFont(v: View, regular: Typeface, bold: Typeface) {
-        if (v is TextView) v.typeface = if (v.typeface?.isBold == true) bold else regular
+        if (v is TextView) {
+            v.typeface = if (v.typeface?.isBold == true) bold else regular
+            // Persian text that starts with a Latin word must still be right-to-left
+            v.textDirection = View.TEXT_DIRECTION_RTL
+        }
         if (v is ViewGroup) for (i in 0 until v.childCount) applyFont(v.getChildAt(i), regular, bold)
     }
 
     // ------------------------------------------------------------------ UI
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = Color.WHITE
-        window.navigationBarColor = Color.WHITE
-        var flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-        if (Build.VERSION.SDK_INT >= 26) flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        applyTheme()
+        window.statusBarColor = cBg
+        window.navigationBarColor = cBg
+        var flags = 0
+        if (!dark) {
+            flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            if (Build.VERSION.SDK_INT >= 26) flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        }
         window.decorView.systemUiVisibility = flags
 
         val content = LinearLayout(this).apply {
@@ -197,7 +214,9 @@ class MainActivity : Activity() {
         }
         top.addView(View(this).apply { background = orangeGradient(6) }, LinearLayout.LayoutParams(dp(12), dp(12)).apply { marginStart = dp(8) })
         top.addView(label("ShareNet", 20f, cText, bold = true))
-        content.addView(top, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, bottom = 6))
+        top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        top.addView(ThemeToggle(this, dark).apply { setOnClickListener { toggleTheme() } })
+        content.addView(top, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, bottom = 6))
 
         // update banner
         updateText = label("", 13f, cText, bold = true, gravity = Gravity.START or Gravity.CENTER_VERTICAL)
@@ -214,7 +233,7 @@ class MainActivity : Activity() {
         content.addView(updateCard, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 8, bottom = 4))
 
         // main group
-        orb = OrbView(this).apply {
+        orb = OrbView(this, dark).apply {
             setOnClickListener {
                 if (ProxyService.server != null) ProxyService.stop(this@MainActivity)
                 else if (ProxyService.usbDebuggingOn(this@MainActivity)) ProxyService.start(this@MainActivity)
@@ -255,7 +274,7 @@ class MainActivity : Activity() {
         content.addView(mainGroup, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 6))
 
         // USB debugging gate
-        val gateBadge = label("!", 26f, cOrangeLo, bold = true).apply { background = rounded(Color.parseColor("#FFE9D6"), 28) }
+        val gateBadge = label("!", 26f, cOrangeLo, bold = true).apply { background = rounded(cSoft, 28) }
         gateCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -281,7 +300,7 @@ class MainActivity : Activity() {
         // battery / background card
         batteryCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(Color.WHITE, 18, cLine)
+            background = rounded(cSurface, 18, cLine)
             elevation = dp(2).toFloat()
             setPadding(dp(18), dp(16), dp(18), dp(16))
             visibility = View.GONE
@@ -307,7 +326,7 @@ class MainActivity : Activity() {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_NEVER
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(cBg)
             addView(content, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
         setContentView(scroll)
@@ -334,11 +353,6 @@ class MainActivity : Activity() {
         }
         handleIntent(intent)
 
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(downloadReceiver, IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE), Context.RECEIVER_EXPORTED)
-        } else {
-            registerReceiver(downloadReceiver, IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE))
-        }
         UpdateChecker.check(this) { info ->
             runOnUiThread {
                 updateText.text = "نسخه ${info.version} اومده"
@@ -354,19 +368,27 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
             return
         }
-        val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        val req = DownloadManager.Request(Uri.parse(info.apkUrl))
-            .setTitle("ShareNet ${info.version}")
-            .setMimeType("application/vnd.android.package-archive")
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalFilesDir(this, null, "ShareNet-update.apk")
-        downloadId = dm.enqueue(req)
-        updateAction.text = "صبر کن…"
+        if (updating) return
+        updating = true
         updateAction.isEnabled = false
+        updateAction.text = "۰٪"
+        UpdateChecker.downloadAndInstall(
+            this, info,
+            onProgress = { pct ->
+                runOnUiThread { updateAction.text = if (pct >= 100) "نصب…" else fa(pct.toLong()) + "٪" }
+            },
+            onError = { msg ->
+                runOnUiThread {
+                    updating = false
+                    updateAction.isEnabled = true
+                    updateAction.text = "بروزرسانی"
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                }
+            }
+        )
     }
 
     override fun onDestroy() {
-        try { unregisterReceiver(downloadReceiver) } catch (_: Exception) {}
         super.onDestroy()
     }
 
@@ -409,6 +431,12 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // the system installer was closed without installing: let the user try again
+        if (updating && updateAction.text.toString() == "نصب…") {
+            updating = false
+            updateAction.isEnabled = true
+            updateAction.text = "بروزرسانی"
+        }
         handler.post(ticker)
     }
 

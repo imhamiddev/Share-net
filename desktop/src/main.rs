@@ -570,6 +570,41 @@ fn apply_status(ui: &MainWindow, s: Status) {
     render(ui);
 }
 
+/// Where the chosen theme ("dark" / "light") is remembered.
+fn theme_file() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(base).join("ShareNet").join("theme.txt"))
+}
+
+/// Windows "apps use dark mode" setting.
+fn system_dark() -> bool {
+    let mut c = Command::new("reg");
+    c.args([
+        "query",
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        "/v",
+        "AppsUseLightTheme",
+    ]);
+    hide(&mut c);
+    match c.output() {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).trim_end().ends_with("0x0"),
+        Err(_) => false,
+    }
+}
+
+fn initial_dark() -> bool {
+    if let Some(p) = theme_file() {
+        if let Ok(t) = std::fs::read_to_string(p) {
+            match t.trim() {
+                "dark" => return true,
+                "light" => return false,
+                _ => {}
+            }
+        }
+    }
+    system_dark()
+}
+
 fn main() {
     cleanup_stale();
 
@@ -585,6 +620,22 @@ fn main() {
     });
 
     let ui = MainWindow::new().expect("could not create the window");
+    ui.set_dark(initial_dark());
+    ui.on_theme_toggled({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                let d = !ui.get_dark();
+                ui.set_dark(d);
+                if let Some(p) = theme_file() {
+                    if let Some(dir) = p.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = std::fs::write(p, if d { "dark" } else { "light" });
+                }
+            }
+        }
+    });
     render(&ui);
 
     // ---- orb: connect / disconnect
