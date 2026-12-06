@@ -80,8 +80,20 @@ jobs:
         working-directory: desktop
         shell: pwsh
         run: |
-          cargo build --release
-          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          $env:CARGO_TERM_COLOR = "never"
+          cargo build --release 2>&1 | Tee-Object -FilePath build.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            # surface the tail of the build log as annotations (easy to read from the Checks API)
+            $txt = (Get-Content build.log -Raw)
+            if ($txt.Length -gt 7000) { $txt = $txt.Substring($txt.Length - 7000) }
+            for ($i = 0; $i -lt $txt.Length; $i += 1800) {
+              $chunk = $txt.Substring($i, [Math]::Min(1800, $txt.Length - $i))
+              $chunk = $chunk.Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+              Write-Host "::error title=cargo-log-$([int]($i/1800))::$chunk"
+            }
+            throw "cargo build failed"
+          }
           Copy-Item target/release/sharenet.exe build/stage/ShareNet.exe
           Get-Item build/stage/ShareNet.exe | Select-Object Name, Length
 
