@@ -1,0 +1,9 @@
+target/
+node_modules/
+build/
+.gradle/
+local.properties
+desktop/src-tauri/bin/
+desktop/src-tauri/icons/
+desktop/src-tauri/gen/
+*.apk

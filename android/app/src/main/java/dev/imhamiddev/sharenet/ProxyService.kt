@@ -1,0 +1,110 @@
+package dev.imhamiddev.sharenet
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+
+class ProxyService : Service() {
+
+    companion object {
+        const val PORT = 1080
+        const val ACTION_STOP = "dev.imhamiddev.sharenet.STOP"
+        private const val CHANNEL = "sharenet"
+
+        @Volatile var server: Socks5Server? = null
+
+        fun start(c: Context) {
+            val i = Intent(c, ProxyService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
+        }
+
+        fun stop(c: Context) {
+            c.stopService(Intent(c, ProxyService::class.java))
+        }
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        goForeground()
+        if (server == null) {
+            try {
+                val s = Socks5Server(PORT)
+                s.start()
+                server = s
+            } catch (e: Exception) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
+        if (wakeLock == null) {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sharenet:proxy").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun goForeground() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL, "ShareNet", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val stopPi = PendingIntent.getService(
+            this, 0,
+            Intent(this, ProxyService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val openPi = PendingIntent.getActivity(
+            this, 1, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
+        else Notification.Builder(this)
+        val n = builder
+            .setContentTitle("ShareNet")
+            .setContentText("اشتراک اینترنت با کامپیوتر فعال است")
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setContentIntent(openPi)
+            .setOngoing(true)
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                    "توقف", stopPi
+                ).build()
+            )
+            .build()
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(1, n)
+        }
+    }
+
+    override fun onDestroy() {
+        server?.stop()
+        server = null
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+        super.onDestroy()
+    }
+}
