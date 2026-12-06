@@ -33,4 +33,6 @@ h1{font-size:24px;margin-top:14px}
 .ghost:hover{background:rgba(91,108,255,.15)}
 .error{margin-top:12px;color:#ffb4b4;background:rgba(255,107,107,.1);border:1px solid rgba(255,107,107,.3);border-radius:12px;padding:10px 14px;font-size:13px;line-height:1.7}
 footer{margin-top:14px;text-align:center;color:#5e6a82;font-size:11px}
+.update{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;
+  background:rgba(91,108,255,.14);border:1px solid rgba(91,108,255,.45);border-radius:14px;padding:10px 14px;font-size:13px}
 .hidden{display:none!important}

@@ -66,4 +66,37 @@ $('install').addEventListener('click', async () => {
   setBusy(false); refresh();
 });
 
-render(); refresh(); setInterval(refresh, 2500);
+// ---- update check (every time the app opens)
+const REPO = 'imhamiddev/Share-net';
+function newer(a, b) { // is version a newer than b ?
+  const p = (v) => v.replace(/^v/, '').split('.').map((x) => parseInt(x, 10) || 0);
+  const x = p(a), y = p(b);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
+  }
+  return false;
+}
+let updateUrl = null;
+async function checkUpdate() {
+  try {
+    const cur = await invoke('app_version');
+    const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: 'application/vnd.github+json' } });
+    if (!r.ok) return;
+    const rel = await r.json();
+    const asset = (rel.assets || []).find((a) => a.name.toLowerCase().endsWith('.exe'));
+    if (asset && newer(rel.tag_name, cur)) {
+      updateUrl = asset.browser_download_url;
+      $('updateText').textContent = `نسخه جدید ${rel.tag_name} موجود است (نسخه شما ${cur})`;
+      $('update').classList.remove('hidden');
+    }
+  } catch (e) { /* offline: ignore */ }
+}
+$('updateBtn').addEventListener('click', async () => {
+  if (!updateUrl || busy) return;
+  showError(''); setBusy(true, 'در حال دانلود به‌روزرسانی…');
+  $('updateBtn').disabled = true;
+  try { await invoke('download_and_run_update', { url: updateUrl }); }
+  catch (e) { showError(String(e)); setBusy(false); $('updateBtn').disabled = false; render(); }
+});
+
+render(); refresh(); setInterval(refresh, 2500); checkUpdate();

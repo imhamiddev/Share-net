@@ -1,18 +1,125 @@
-# ShareNet
+<div dir="rtl">
 
-PdaNet+-style internet sharing: the whole Windows PC exits to the internet through your Android phone
-(including the phone's VPN), over a USB cable.
+# ShareNet — اشتراک اینترنت و VPN گوشی با کامپیوتر از طریق کابل
 
-- `android/` – Kotlin app: foreground service running a local SOCKS5 server (127.0.0.1:1080).
-- `desktop/` – Rust + Tauri Windows app: talks to the phone through `adb forward`, then starts a
-  Wintun TUN tunnel (tun2proxy) so **all** PC traffic goes through the phone.
+ShareNet یک جایگزین اختصاصی و متن‌باز برای PdaNet+ است. گوشی اندروید را با کابل USB به کامپیوتر ویندوزی وصل می‌کنید و **کل ترافیک کامپیوتر** از اینترنت گوشی خارج می‌شود؛ یعنی آیپی کامپیوتر همان آیپی گوشی می‌شود.
+اگر روی گوشی VPN روشن باشد، کامپیوتر هم از همان VPN استفاده می‌کند و نیازی به نصب VPN روی PC نیست.
 
-## Use
-1. Install the desktop installer, run it (it asks for admin rights).
-2. Phone: enable *USB debugging*, plug in the cable, accept the RSA prompt.
-3. In the desktop app press **Install on phone** (first time only), then the big button.
+## ✨ امکانات
 
-DNS is resolved on the phone. Only TCP is tunnelled (adb forward is TCP-only); other UDP (e.g. QUIC)
-is dropped so browsers fall back to TCP.
+- انتقال اینترنت (و VPN) گوشی به کل ویندوز، نه فقط یک مرورگر
+- رابط کاربری مدرن و تیره، با یک دکمه برای اتصال
+- نصب برنامه روی گوشی مستقیم از داخل برنامه دسکتاپ (بدون جابه‌جایی فایل)
+- نمایش آیپی خروجی بعد از اتصال
+- DNS روی خود گوشی حل می‌شود (نشت DNS ندارید)
+- **بررسی خودکار نسخه جدید** هر بار که برنامه باز می‌شود، و دانلود و نصب از داخل خود برنامه (هم ویندوز، هم اندروید)
 
-Builds come from GitHub Actions (artifacts: `sharenet.apk`, Windows NSIS installer).
+## 📥 دانلود
+
+آخرین نسخه را از بخش **[Releases](https://github.com/imhamiddev/Share-net/releases/latest)** بگیرید:
+
+| فایل | برای |
+|---|---|
+| `ShareNet_x.y.z_x64-setup.exe` | نصب‌کننده ویندوز (۶۴ بیتی) |
+| `ShareNet-Android.apk` | اپ اندروید (اندروید ۷ به بالا) |
+
+## 🚀 روش استفاده
+
+### یک بار آماده‌سازی
+
+1. روی گوشی: **تنظیمات ← درباره گوشی ← شماره بیلد** را ۷ بار بزنید تا گزینه‌های توسعه‌دهنده فعال شود.
+2. **تنظیمات ← گزینه‌های توسعه‌دهنده ← USB debugging** را روشن کنید.
+3. نصب‌کننده ویندوز را اجرا و برنامه را نصب کنید.
+4. گوشی را با کابل به PC وصل کنید. روی گوشی پیام *Allow USB debugging* را تایید کنید (می‌توانید *Always allow* را بزنید).
+5. برنامه **ShareNet** را روی PC باز کنید (دسترسی ادمین می‌خواهد؛ لازم است چون کارت شبکه مجازی می‌سازد).
+6. اگر کنار «اپ ShareNet روی گوشی» نوشته «نصب نیست»، دکمه **نصب روی گوشی** را بزنید. (یا خودتان APK را روی گوشی نصب کنید.)
+
+### هر بار استفاده
+
+1. اگر می‌خواهید ترافیک از VPN رد شود، اول **VPN گوشی را روشن کنید**.
+2. گوشی را با کابل وصل کنید و برنامه ShareNet را روی PC باز کنید.
+3. دکمه بزرگ را بزنید. بعد از چند ثانیه وضعیت **«متصل»** و آیپی گوشی نمایش داده می‌شود.
+4. برای قطع، دوباره همان دکمه را بزنید.
+
+> نیازی به روشن کردن USB Tethering نیست؛ فقط USB debugging کافی است.
+
+## 🔧 نحوه کار
+
+```
+برنامه‌های ویندوز
+      │  (کل ترافیک)
+      ▼
+کارت شبکه مجازی Wintun ── tun2proxy ──▶ SOCKS5 روی 127.0.0.1:1080
+                                              │  adb forward (کابل USB)
+                                              ▼
+                         اپ اندروید: سرور SOCKS5 روی 127.0.0.1:1080
+                                              │
+                                              ▼
+                       اینترنت گوشی (و VPN گوشی، اگر روشن باشد)
+```
+
+- **اپ اندروید** (Kotlin): یک سرویس پیش‌زمینه که سرور SOCKS5 را فقط روی `127.0.0.1` گوشی اجرا می‌کند. اتصال‌ها را خود اپ باز می‌کند، پس مسیرشان همان مسیر شبکه فعال گوشی است (شامل VPN).
+- **اپ دسکتاپ** (Rust + Tauri): با `adb forward` پورت ۱۰۸۰ کامپیوتر را به پورت ۱۰۸۰ گوشی وصل می‌کند، اپ گوشی را راه می‌اندازد و سپس تونل Wintun را با `tun2proxy` می‌سازد تا همه چیز از پروکسی گوشی بگذرد.
+- چون پروکسی فقط روی loopback است، هیچ دستگاه دیگری در شبکه به آن دسترسی ندارد.
+
+## ⚠️ محدودیت‌ها
+
+- `adb forward` فقط **TCP** را عبور می‌دهد. UDP (مثل QUIC/HTTP3، بازی‌های آنلاین، تماس تصویری مبتنی بر UDP) کار نمی‌کند. مرورگرها خودکار به TCP برمی‌گردند.
+- فقط ویندوز ۱۰/۱۱ (۶۴ بیتی) پشتیبانی می‌شود.
+- هم‌زمان فقط یک گوشی.
+- اپ دسکتاپ باید با دسترسی ادمین اجرا شود.
+- فایل APK با کلید debug امضا شده است؛ اندروید هنگام نصب ممکن است هشدار «منبع ناشناس» بدهد.
+
+## 🩺 رفع مشکل
+
+| مشکل | راه‌حل |
+|---|---|
+| «گوشی پیدا نشد» | کابل داده (نه فقط شارژ) بزنید، USB debugging را روشن کنید، حالت USB را روی File Transfer بگذارید و درایور USB گوشی را نصب کنید |
+| «روی گوشی تایید کنید» | روی گوشی پیام Allow USB debugging را تایید کنید |
+| «اپ روی گوشی نصب نیست» | دکمه **نصب روی گوشی** را بزنید |
+| «پروکسی روی گوشی بالا نیامد» | اپ ShareNet را روی گوشی باز کنید و **شروع** را بزنید؛ بهینه‌سازی باتری برای آن را خاموش کنید |
+| «تونل بلافاصله بسته شد» | برنامه را با Run as administrator اجرا کنید؛ آنتی‌ویروس ممکن است `wintun.dll` را مسدود کرده باشد |
+| متصل است ولی سایت‌ها باز نمی‌شوند | VPN گوشی را بررسی کنید که خودش وصل و سالم باشد؛ یک بار قطع و وصل کنید |
+| بعد از بسته شدن ناگهانی برنامه اینترنت PC قطع است | برنامه را دوباره باز کنید و Connect و Disconnect بزنید، یا PC را ری‌استارت کنید |
+
+## 🔄 به‌روزرسانی
+
+هر بار که **هر یک از دو برنامه** باز شود، آخرین Release در GitHub بررسی می‌شود. اگر نسخه جدیدتری باشد، بالای صفحه یک نوار نشان داده می‌شود:
+
+- **ویندوز:** دکمه «دانلود و نصب» نصب‌کننده را دانلود، برنامه را می‌بندد و نصب را اجرا می‌کند.
+- **اندروید:** دکمه «دانلود و نصب» APK را دانلود می‌کند و صفحه نصب اندروید را باز می‌کند (بار اول باید اجازه «نصب از این منبع» را بدهید).
+
+## 🛠 ساخت از سورس
+
+ساخت هر دو برنامه خودکار روی GitHub Actions انجام می‌شود (`.github/workflows/build.yml`). با زدن یک تگ مثل `v0.3.0` فایل‌ها در Releases منتشر می‌شوند:
+
+```bash
+git tag v0.3.0
+git push origin v0.3.0
+```
+
+برای ساخت محلی:
+
+- **اندروید:** Android Studio یا `gradle assembleDebug` در پوشه `android/` (JDK 17)
+- **ویندوز:** Rust، Node.js و WebView2 نصب باشد؛ فایل‌های `adb.exe` و `tun2proxy-bin.exe` و `wintun.dll` و `sharenet.apk` را در `desktop/src-tauri/bin/` بگذارید؛ سپس در پوشه `desktop/`:
+  ```bash
+  npm install
+  npx tauri icon app-icon.png
+  npx tauri build
+  ```
+
+برای انتشار نسخه جدید، شماره نسخه را در `android/app/build.gradle.kts`، `desktop/src-tauri/Cargo.toml` و `desktop/src-tauri/tauri.conf.json` بالا ببرید و تگ بزنید.
+
+## 📁 ساختار پروژه
+
+```
+android/   اپ اندروید (Kotlin) — سرور SOCKS5 + بررسی نسخه
+desktop/   اپ ویندوز (Rust + Tauri) — رابط کاربری، adb، تونل، بروزرسانی
+.github/   ساخت خودکار و انتشار
+```
+
+## 🙏 ابزارهای استفاده‌شده
+
+[Tauri](https://tauri.app) • [tun2proxy](https://github.com/tun2proxy/tun2proxy) • [Wintun](https://www.wintun.net) • Android Platform Tools (adb)
+
+</div>

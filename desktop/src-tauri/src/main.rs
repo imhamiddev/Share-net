@@ -280,6 +280,40 @@ async fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<ConnectIn
 }
 
 #[tauri::command]
+fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// Download the new installer to %TEMP%, launch it and quit so it can replace the files.
+#[tauri::command]
+async fn download_and_run_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<(), String> {
+    if !url.starts_with("https://github.com/imhamiddev/") {
+        return Err("آدرس به‌روزرسانی معتبر نیست".into());
+    }
+    let dest = std::env::temp_dir().join("ShareNet-Setup.exe");
+    let resp = ureq::get(&url)
+        .set("User-Agent", "ShareNet-Updater")
+        .call()
+        .map_err(|e| format!("دانلود ناموفق بود: {e}"))?;
+    {
+        let mut file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+        std::io::copy(&mut resp.into_reader(), &mut file)
+            .map_err(|e| format!("ذخیره فایل ناموفق بود: {e}"))?;
+    }
+    kill_tunnel(&state);
+    let _ = adb(&app, &["forward", "--remove", &format!("tcp:{PORT}")]);
+    Command::new(&dest)
+        .spawn()
+        .map_err(|e| format!("اجرای نصب‌کننده ناموفق بود: {e}"))?;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
 async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     kill_tunnel(&state);
     let _ = adb(&app, &["forward", "--remove", &format!("tcp:{PORT}")]);
@@ -295,6 +329,8 @@ fn main() {
             status,
             connect,
             disconnect,
+            app_version,
+            download_and_run_update,
             install_phone_app
         ])
         .build(tauri::generate_context!())

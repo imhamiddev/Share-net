@@ -2,7 +2,14 @@ package dev.imhamiddev.sharenet
 
 import android.Manifest
 import android.app.Activity
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
+import android.provider.Settings
+import android.widget.Toast
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -23,6 +30,23 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var stats: TextView
     private lateinit var button: Button
+    private lateinit var updateBtn: Button
+    private var downloadId = -1L
+    private val downloadReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            val id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1)
+            if (id != downloadId) return
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val uri = dm.getUriForDownloadedFile(id) ?: run {
+                Toast.makeText(ctx, "دانلود ناموفق بود", Toast.LENGTH_LONG).show(); return
+            }
+            startActivity(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }
+    }
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() {
@@ -90,6 +114,19 @@ class MainActivity : Activity() {
             setPadding(0, dp(48), 0, 0)
         }
 
+        updateBtn = Button(this).apply {
+            visibility = View.GONE
+            textSize = 14f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#2A3350"))
+                setStroke(dp(1), Color.parseColor("#5B6CFF"))
+            }
+        }
+        root.addView(updateBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(52)).apply { bottomMargin = dp(28) })
         root.addView(title)
         root.addView(sub)
         root.addView(status)
@@ -104,6 +141,43 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
         handleIntent(intent)
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(downloadReceiver, IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE), Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(downloadReceiver, IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE))
+        }
+        UpdateChecker.check(this) { info ->
+            runOnUiThread {
+                updateBtn.text = "نسخه جدید ${info.version} موجود است — دانلود و نصب"
+                updateBtn.visibility = View.VISIBLE
+                updateBtn.setOnClickListener { startUpdate(info) }
+            }
+        }
+    }
+
+    private fun startUpdate(info: UpdateInfo) {
+        if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(this, "اجازه نصب برنامه از این منبع را فعال کنید و دوباره بزنید", Toast.LENGTH_LONG).show()
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+            )
+            return
+        }
+        val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+        val req = DownloadManager.Request(Uri.parse(info.apkUrl))
+            .setTitle("ShareNet ${info.version}")
+            .setMimeType("application/vnd.android.package-archive")
+            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            .setDestinationInExternalFilesDir(this, null, "ShareNet-update.apk")
+        downloadId = dm.enqueue(req)
+        updateBtn.text = "در حال دانلود…"
+        updateBtn.isEnabled = false
+    }
+
+    override fun onDestroy() {
+        try { unregisterReceiver(downloadReceiver) } catch (_: Exception) {}
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
