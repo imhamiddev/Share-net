@@ -1,11 +1,14 @@
+@font-face{font-family:"Vazirmatn";src:url("fonts/Vazirmatn-Regular.woff2") format("woff2");font-weight:400;font-style:normal;font-display:block}
+@font-face{font-family:"Vazirmatn";src:url("fonts/Vazirmatn-Medium.woff2") format("woff2");font-weight:500;font-style:normal;font-display:block}
+@font-face{font-family:"Vazirmatn";src:url("fonts/Vazirmatn-Bold.woff2") format("woff2");font-weight:700;font-style:normal;font-display:block}
 :root{--bg:#0b0f1a;--card:#121828;--line:#1e2740;--text:#eef1f8;--mute:#8a94a8;--accent:#5b6cff;--ok:#3ddc97;--bad:#ff6b6b}
 *{box-sizing:border-box;margin:0}
 html,body{height:100%}
-body{background:var(--bg);color:var(--text);font-family:"Segoe UI",Tahoma,sans-serif;overflow:hidden;user-select:none}
+body{background:var(--bg);color:var(--text);font-family:"Vazirmatn","Segoe UI",Tahoma,sans-serif;overflow-x:hidden;overflow-y:auto;user-select:none}
 .glow{position:fixed;width:520px;height:520px;left:50%;top:-180px;transform:translateX(-50%);
   background:radial-gradient(circle,rgba(91,108,255,.28),transparent 65%);transition:background .6s}
 body.on .glow{background:radial-gradient(circle,rgba(61,220,151,.28),transparent 65%)}
-main{position:relative;height:100%;padding:28px 24px 16px;display:flex;flex-direction:column}
+main{position:relative;min-height:100%;padding:28px 24px 16px;display:flex;flex-direction:column}
 header{text-align:center}
 .logo{font-size:26px;font-weight:800;letter-spacing:.5px}
 .tag{color:var(--mute);font-size:13px;margin-top:4px}
@@ -50,3 +53,6 @@ footer{margin-top:14px;text-align:center;color:#5e6a82;font-size:11px}
   font-family:inherit;font-size:15px;font-weight:700;cursor:pointer;box-shadow:0 10px 26px rgba(91,108,255,.35)}
 .primary:hover{filter:brightness(1.08)}.primary:disabled{opacity:.5;cursor:default}
 .hidden{display:none!important}
+
+::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:#1e2740;border-radius:8px}::-webkit-scrollbar-track{background:transparent}
+button{font-family:inherit}

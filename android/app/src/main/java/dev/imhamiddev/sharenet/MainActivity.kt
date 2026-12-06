@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -56,6 +57,12 @@ class MainActivity : Activity() {
             refresh()
             handler.postDelayed(this, 1000)
         }
+    }
+
+    /** Applies the bundled Vazirmatn font to every text in the view tree (bold stays bold). */
+    private fun applyFont(v: View, regular: Typeface, bold: Typeface) {
+        if (v is TextView) v.typeface = if (v.typeface?.isBold == true) bold else regular
+        if (v is ViewGroup) for (i in 0 until v.childCount) applyFont(v.getChildAt(i), regular, bold)
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -177,6 +184,9 @@ class MainActivity : Activity() {
         root.addView(button, LinearLayout.LayoutParams(dp(240), dp(56)))
         root.addView(hint)
         setContentView(root)
+        applyFont(root,
+            Typeface.createFromAsset(assets, "fonts/Vazirmatn-Regular.ttf"),
+            Typeface.createFromAsset(assets, "fonts/Vazirmatn-Bold.ttf"))
 
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
