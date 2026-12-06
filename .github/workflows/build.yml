@@ -51,7 +51,7 @@ jobs:
           name: sharenet-apk
           path: desktop/build/stage
 
-      - name: Fetch adb, tun2proxy, Wintun and the WebView2 bootstrapper
+      - name: Fetch adb, tun2proxy, Wintun, the offline WebView2 runtime and the VC++ runtime
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,7 +70,9 @@ jobs:
             Expand-Archive wt.zip -DestinationPath wt
             Copy-Item wt/wintun/bin/amd64/wintun.dll $stage
           }
-          Invoke-WebRequest "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile "$stage/MicrosoftEdgeWebview2Setup.exe"
+          # Standalone (offline) WebView2 runtime, x64 - the installer carries it so no internet is needed
+          Invoke-WebRequest "https://go.microsoft.com/fwlink/?linkid=2124701" -OutFile "$stage/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+          Invoke-WebRequest "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile "$stage/vc_redist.x64.exe"
           Get-ChildItem $stage | Select-Object Name, Length
 
       - uses: actions/setup-node@v4

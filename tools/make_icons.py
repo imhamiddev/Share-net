@@ -2,7 +2,7 @@
 import math, os
 from PIL import Image, ImageDraw
 
-C1, C2 = (106, 121, 255), (66, 84, 238)
+C1, C2 = (255, 154, 61), (255, 106, 0)
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 RES = os.path.join(ROOT, "android/app/src/main/res")
 

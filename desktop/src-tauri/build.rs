@@ -1,11 +1,12 @@
 fn main() {
-    // The app needs administrator rights to create the Wintun adapter and edit routes.
+    // The app needs administrator rights to create the Wintun adapter and edit routes. It starts as a
+    // normal user and, when it is not elevated, explains why and offers to restart with admin rights.
     let manifest = r#"
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>

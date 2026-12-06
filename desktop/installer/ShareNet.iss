@@ -1,7 +1,6 @@
-; ShareNet installer (Windows 10/11, 64-bit).
-; adb, Wintun, the tunnel and the phone APK are inside this file, so no download is needed.
-; The only exception: if the Microsoft WebView2 runtime is missing (rare on Win10/11),
-; its small bootstrapper is started and needs internet once.
+; ShareNet installer (Windows 10/11, 64-bit) - fully offline.
+; adb, Wintun, the tunnel, the phone APK, the Microsoft WebView2 runtime (standalone installer)
+; and the Visual C++ runtime are all inside this file. Nothing is downloaded while installing.
 ; Build: ISCC.exe /DAppVersion=1.1.0 ShareNet.iss   (expects ..\build\stage)
 
 #ifndef AppVersion
@@ -46,7 +45,8 @@ Source: "..\build\stage\adb.exe";               DestDir: "{app}"; Flags: ignorev
 Source: "..\build\stage\AdbWinApi.dll";         DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\stage\AdbWinUsbApi.dll";      DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\stage\sharenet.apk";          DestDir: "{app}"; Flags: ignoreversion
-Source: "..\build\stage\MicrosoftEdgeWebview2Setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+Source: "..\build\stage\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: not WebView2Installed
+Source: "..\build\stage\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: not VCRedistInstalled
 
 [Icons]
 Name: "{group}\ShareNet";           Filename: "{app}\ShareNet.exe"
@@ -54,7 +54,8 @@ Name: "{group}\Uninstall ShareNet"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\ShareNet";     Filename: "{app}\ShareNet.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{tmp}\MicrosoftEdgeWebview2Setup.exe"; Parameters: "/silent /install"; StatusMsg: "Installing Microsoft WebView2 (internet needed once)..."; Flags: waituntilterminated; Check: not WebView2Installed
+Filename: "{tmp}\vc_redist.x64.exe"; Parameters: "/install /quiet /norestart"; StatusMsg: "Installing Visual C++ runtime..."; Flags: waituntilterminated; Check: not VCRedistInstalled
+Filename: "{tmp}\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Parameters: "/silent /install"; StatusMsg: "Installing Microsoft WebView2 runtime (offline, takes a minute)..."; Flags: waituntilterminated; Check: not WebView2Installed
 Filename: "{app}\ShareNet.exe"; Description: "Launch ShareNet"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
@@ -76,9 +77,38 @@ begin
     (RegQueryStringValue(HKCU, WV2Key, 'pv', v) and (v <> '') and (v <> '0.0.0.0'));
 end;
 
+function VCRedistInstalled: Boolean;
+var
+  v: Cardinal;
+begin
+  Result := RegQueryDWordValue(HKLM, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\X64', 'Installed', v) and (v = 1);
+end;
+
+{ Remove an older ShareNet that was installed by the previous (NSIS) installer. }
+procedure RemoveOldNsisInstall;
+var
+  s, dir: String;
+  code: Integer;
+begin
+  if RegQueryStringValue(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\ShareNet', 'UninstallString', s) or
+     RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\ShareNet', 'UninstallString', s) then
+  begin
+    s := RemoveQuotes(s);
+    dir := ExtractFileDir(s);
+    if FileExists(s) then
+      Exec(s, '/S _?=' + dir, '', SW_HIDE, ewWaitUntilTerminated, code);
+  end;
+end;
+
+function InitializeSetup: Boolean;
+begin
+  RemoveOldNsisInstall;
+  Result := True;
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if (CurPageID = wpFinished) and (not WebView2Installed) then
-    MsgBox('Microsoft WebView2 could not be installed (no internet?). ShareNet needs it to open. ' +
-           'Connect to the internet once and run this installer again.', mbError, MB_OK);
+    MsgBox('Microsoft WebView2 could not be installed. ShareNet needs it to open. ' +
+           'Run this installer again as administrator.', mbError, MB_OK);
 end;

@@ -91,14 +91,15 @@ class ProxyService : Service() {
         else Notification.Builder(this)
         val n = builder
             .setContentTitle("ShareNet")
-            .setContentText("اشتراک اینترنت با کامپیوتر فعال است")
+            .setContentText("اینترنت گوشی در دسترس کامپیوتره")
+            .setColor(0xFFFF7A1A.toInt())
             .setSmallIcon(R.drawable.ic_stat_net)
             .setContentIntent(openPi)
             .setOngoing(true)
             .addAction(
                 Notification.Action.Builder(
                     Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
-                    "توقف", stopPi
+                    "قطع کن", stopPi
                 ).build()
             )
             .build()
@@ -107,6 +108,11 @@ class ProxyService : Service() {
         } else {
             startForeground(1, n)
         }
+    }
+
+    /** Swiping the app away must not stop sharing: the foreground service keeps running. */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {

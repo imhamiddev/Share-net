@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 const PORT: u16 = 1080;
 const PKG: &str = "dev.imhamiddev.sharenet";
@@ -18,6 +18,8 @@ struct AppState {
     tunnel: Mutex<Option<Child>>,
     /// consecutive status checks in which the phone was missing while connected
     missing: AtomicU32,
+    /// consecutive status checks in which the phone's proxy stopped answering while connected
+    proxy_missing: AtomicU32,
 }
 
 #[derive(Serialize, Default)]
@@ -29,6 +31,8 @@ struct Status {
     connected: bool,
     /// true when the tunnel was closed because the phone was unplugged
     dropped: bool,
+    /// "device" (phone unplugged) | "phone_stopped" (sharing switched off on the phone)
+    dropped_reason: String,
 }
 
 #[derive(Serialize)]
@@ -178,6 +182,7 @@ async fn status(app: AppHandle, state: State<'_, AppState>) -> Result<Status, St
     let (ds, serial) = device_state(&app);
     let mut connected = connected;
     let mut dropped = false;
+    let mut dropped_reason = String::new();
     if connected && ds != "ready" {
         // phone unplugged / USB debugging turned off while connected
         if state.missing.fetch_add(1, Ordering::SeqCst) >= 1 {
@@ -185,9 +190,23 @@ async fn status(app: AppHandle, state: State<'_, AppState>) -> Result<Status, St
             state.missing.store(0, Ordering::SeqCst);
             connected = false;
             dropped = true;
+            dropped_reason = "device".into();
         }
     } else {
         state.missing.store(0, Ordering::SeqCst);
+        if connected && !socks_probe() {
+            // the user pressed "stop" on the phone: close the PC side as well
+            if state.proxy_missing.fetch_add(1, Ordering::SeqCst) >= 1 {
+                kill_tunnel(&state);
+                let _ = adb(&app, &["forward", "--remove", &format!("tcp:{PORT}")]);
+                state.proxy_missing.store(0, Ordering::SeqCst);
+                connected = false;
+                dropped = true;
+                dropped_reason = "phone_stopped".into();
+            }
+        } else {
+            state.proxy_missing.store(0, Ordering::SeqCst);
+        }
     }
     let app_installed = if ds == "ready" {
         adb(&app, &["shell", "pm", "path", PKG])
@@ -202,6 +221,7 @@ async fn status(app: AppHandle, state: State<'_, AppState>) -> Result<Status, St
         app_installed,
         connected,
         dropped,
+        dropped_reason,
     })
 }
 
@@ -323,8 +343,7 @@ async fn download_and_run_update(
         std::io::copy(&mut resp.into_reader(), &mut file)
             .map_err(|e| format!("ذخیره فایل ناموفق بود: {e}"))?;
     }
-    kill_tunnel(&state);
-    let _ = adb(&app, &["forward", "--remove", &format!("tcp:{PORT}")]);
+    full_disconnect(&app, &state);
     Command::new(&dest)
         .spawn()
         .map_err(|e| format!("اجرای نصب‌کننده ناموفق بود: {e}"))?;
@@ -332,11 +351,76 @@ async fn download_and_run_update(
     Ok(())
 }
 
+/// Tell the phone app to stop sharing (so "disconnect" on the PC also switches the phone off).
+fn stop_phone(app: &AppHandle) {
+    let _ = adb(
+        app,
+        &[
+            "shell", "am", "broadcast",
+            "-n", &format!("{PKG}/.StopReceiver"),
+            "-a", &format!("{PKG}.STOP"),
+        ],
+    );
+}
+
+fn full_disconnect(app: &AppHandle, state: &AppState) {
+    kill_tunnel(state);
+    stop_phone(app);
+    let _ = adb(app, &["forward", "--remove", &format!("tcp:{PORT}")]);
+}
+
 #[tauri::command]
 async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    kill_tunnel(&state);
-    let _ = adb(&app, &["forward", "--remove", &format!("tcp:{PORT}")]);
+    full_disconnect(&app, &state);
     Ok(())
+}
+
+/// Close the app for real (the UI asked the user first): tunnel down, phone stopped.
+#[tauri::command]
+async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    full_disconnect(&app, &state);
+    app.exit(0);
+    Ok(())
+}
+
+/// Is the app running with administrator rights? (`fltmc` only works for admins.)
+#[tauri::command]
+fn is_admin() -> bool {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("cmd");
+        hide(&mut c);
+        return c
+            .args(["/C", "fltmc >nul 2>&1"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(true);
+    }
+    #[cfg(not(windows))]
+    true
+}
+
+/// Re-launch ShareNet through the Windows UAC prompt. If the user says "No" we stay open.
+#[tauri::command]
+async fn restart_as_admin(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let script = format!(
+        "try {{ Start-Process -FilePath '{}' -Verb RunAs -ErrorAction Stop; exit 0 }} catch {{ exit 1 }}",
+        exe.display().to_string().replace('\'', "''")
+    );
+    let mut c = Command::new("powershell");
+    hide(&mut c);
+    let st = c
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .status()
+        .map_err(|e| format!("اجرا نشد: {e}"))?;
+    if st.success() {
+        kill_tunnel(&state);
+        app.exit(0);
+        Ok(())
+    } else {
+        Err("اجازه ادمین داده نشد. دوباره امتحان کن و توی پنجره ویندوز روی «Yes» بزن".into())
+    }
 }
 
 /// A previous run that crashed may have left a tunnel process behind.
@@ -353,6 +437,14 @@ fn main() {
         .manage(AppState {
             tunnel: Mutex::new(None),
             missing: AtomicU32::new(0),
+            proxy_missing: AtomicU32::new(0),
+        })
+        .on_window_event(|window, event| {
+            // never close silently: the UI asks "close?" and calls quit_app on confirm
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.emit("close-requested", ());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             status,
@@ -360,14 +452,17 @@ fn main() {
             disconnect,
             app_version,
             download_and_run_update,
-            install_phone_app
+            install_phone_app,
+            quit_app,
+            is_admin,
+            restart_as_admin
         ])
         .build(tauri::generate_context!())
         .expect("error while building ShareNet")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 if let Some(st) = app.try_state::<AppState>() {
-                    kill_tunnel(&st);
+                    full_disconnect(app, &st);
                 }
             }
         });

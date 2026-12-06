@@ -7,42 +7,60 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-  <div class="glow"></div>
   <main>
-    <div id="update" class="update hidden">
-      <span id="updateText">نسخه جدید موجود است</span>
-      <button id="updateBtn" class="ghost">دانلود و نصب</button>
-    </div>
     <header>
-      <div class="logo">ShareNet</div>
-      <div class="tag">اینترنت و VPN گوشی، روی کل کامپیوتر</div>
+      <div class="brand"><i class="mark"><svg viewBox="0 0 24 24"><path d="M12 3.5v8M7 6.6a7 7 0 1 0 10 0" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/></svg></i><span>ShareNet</span></div>
+      <p class="tag">اینترنت گوشی، روی کل کامپیوتر</p>
     </header>
 
-    <section id="gate" class="gate hidden">
-      <div class="gate-badge" id="gateBadge">!</div>
+    <div id="update" class="update hidden">
+      <span id="updateText">نسخه جدید اومده</span>
+      <button id="updateBtn" class="soft">بروزرسانی</button>
+    </div>
+
+    <section id="gate" class="screen gate hidden">
+      <div class="badge" id="gateBadge"><span id="gateIcon">!</span></div>
       <h2 id="gateTitle"></h2>
       <p id="gateText"></p>
       <ol id="gateSteps" class="steps"></ol>
-      <button id="recheck" class="primary">بررسی دوباره</button>
-      <button id="install" class="primary hidden">نصب روی گوشی</button>
+      <div class="gate-actions">
+        <button id="recheck" class="primary">یه بار دیگه چک کن</button>
+        <button id="install" class="primary hidden">نصب روی گوشی</button>
+        <button id="admin" class="primary hidden">اجرا با دسترسی ادمین</button>
+      </div>
     </section>
 
-    <section id="stage" class="stage hidden">
-      <button id="orb" class="orb" aria-label="connect">
-        <svg viewBox="0 0 24 24" class="icon"><path d="M12 2v10M6.3 6.3a8 8 0 1 0 11.4 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-      </button>
-      <h1 id="title">قطع</h1>
-      <p id="sub">گوشی را با کابل وصل کنید</p>
-      <div id="ipbox" class="ipbox hidden"><span>آیپی شما</span><b id="ip">—</b></div>
+    <section id="stage" class="screen stage hidden">
+      <div class="orb-wrap">
+        <i class="ring r1"></i><i class="ring r2"></i>
+        <button id="orb" class="orb" aria-label="connect">
+          <i class="spin"></i>
+          <svg viewBox="0 0 24 24" class="icon"><path d="M12 2.8v8.4M6.3 6.3a8 8 0 1 0 11.4 0" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <h1 id="title">قطعه</h1>
+      <p id="sub">گوشی رو با کابل وصل کن و دکمه رو بزن</p>
+      <div id="ipbox" class="ipbox hidden"><span>آیپی تو</span><b id="ip">—</b></div>
     </section>
 
     <section id="cards" class="cards hidden">
-      <div class="card"><i class="dot ok"></i><div><b>گوشی</b><small id="txtPhone">—</small></div></div>
+      <div class="card"><i class="dot" id="dot"></i><div><b>گوشی</b><small id="txtPhone">—</small></div></div>
     </section>
 
-    <p id="error" class="error hidden"></p>
-    <footer>USB debugging روشن باشد • این برنامه نیاز به دسترسی ادمین دارد</footer>
+    <p id="error" class="note hidden"></p>
+    <footer>USB debugging روشن باشه</footer>
   </main>
+
+  <div id="modal" class="modal hidden">
+    <div class="sheet" role="dialog" aria-modal="true">
+      <h3 id="modalTitle">از ShareNet خارج می‌شی؟</h3>
+      <p id="modalText"></p>
+      <div class="sheet-actions">
+        <button id="modalOk" class="primary">بستن برنامه</button>
+        <button id="modalCancel" class="ghost">لغو</button>
+      </div>
+    </div>
+  </div>
   <script src="app.js"></script>
 </body>
 </html>
