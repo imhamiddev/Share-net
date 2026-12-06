@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,8 @@ const PKG: &str = "dev.imhamiddev.sharenet";
 
 struct AppState {
     tunnel: Mutex<Option<Child>>,
+    /// consecutive status checks in which the phone was missing while connected
+    missing: AtomicU32,
 }
 
 #[derive(Serialize, Default)]
@@ -24,6 +27,8 @@ struct Status {
     device: Option<String>,
     app_installed: bool,
     connected: bool,
+    /// true when the tunnel was closed because the phone was unplugged
+    dropped: bool,
 }
 
 #[derive(Serialize)]
@@ -171,6 +176,19 @@ async fn status(app: AppHandle, state: State<'_, AppState>) -> Result<Status, St
         }
     };
     let (ds, serial) = device_state(&app);
+    let mut connected = connected;
+    let mut dropped = false;
+    if connected && ds != "ready" {
+        // phone unplugged / USB debugging turned off while connected
+        if state.missing.fetch_add(1, Ordering::SeqCst) >= 1 {
+            kill_tunnel(&state);
+            state.missing.store(0, Ordering::SeqCst);
+            connected = false;
+            dropped = true;
+        }
+    } else {
+        state.missing.store(0, Ordering::SeqCst);
+    }
     let app_installed = if ds == "ready" {
         adb(&app, &["shell", "pm", "path", PKG])
             .map(|o| o.contains("package:"))
@@ -183,6 +201,7 @@ async fn status(app: AppHandle, state: State<'_, AppState>) -> Result<Status, St
         device: serial,
         app_installed,
         connected,
+        dropped,
     })
 }
 
@@ -320,10 +339,20 @@ async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
     Ok(())
 }
 
+/// A previous run that crashed may have left a tunnel process behind.
+fn cleanup_stale() {
+    let mut c = Command::new("taskkill");
+    c.args(["/F", "/IM", "tun2proxy-bin.exe"]);
+    hide(&mut c);
+    let _ = c.output();
+}
+
 fn main() {
+    cleanup_stale();
     tauri::Builder::default()
         .manage(AppState {
             tunnel: Mutex::new(None),
+            missing: AtomicU32::new(0),
         })
         .invoke_handler(tauri::generate_handler![
             status,

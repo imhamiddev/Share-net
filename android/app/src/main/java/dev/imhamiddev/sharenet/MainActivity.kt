@@ -31,6 +31,9 @@ class MainActivity : Activity() {
     private lateinit var stats: TextView
     private lateinit var button: Button
     private lateinit var updateBtn: Button
+    private lateinit var sub: TextView
+    private lateinit var hint: TextView
+    private lateinit var gate: LinearLayout
     private var downloadId = -1L
     private val downloadReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) {
@@ -77,7 +80,7 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
         }
-        val sub = TextView(this).apply {
+        sub = TextView(this).apply {
             text = "اشتراک اینترنت (و VPN) گوشی با کامپیوتر از طریق کابل"
             textSize = 14f
             setTextColor(Color.parseColor("#8A94A8"))
@@ -102,11 +105,11 @@ class MainActivity : Activity() {
             isAllCaps = false
             setOnClickListener {
                 if (ProxyService.server != null) ProxyService.stop(this@MainActivity)
-                else ProxyService.start(this@MainActivity)
+                else if (ProxyService.usbDebuggingOn(this@MainActivity)) ProxyService.start(this@MainActivity)
                 handler.postDelayed({ refresh() }, 300)
             }
         }
-        val hint = TextView(this).apply {
+        hint = TextView(this).apply {
             text = "۱) USB debugging را روشن کنید\n۲) گوشی را با کابل به PC وصل کنید\n۳) در برنامه ShareNet روی PC دکمه اتصال را بزنید"
             textSize = 13f
             setTextColor(Color.parseColor("#5E6A82"))
@@ -127,6 +130,46 @@ class MainActivity : Activity() {
         }
         root.addView(updateBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(52)).apply { bottomMargin = dp(28) })
+        gate = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.parseColor("#1A1420"))
+                setStroke(dp(1), Color.parseColor("#FF6B6B"))
+            }
+            setPadding(dp(20), dp(24), dp(20), dp(24))
+            addView(TextView(context).apply {
+                text = "USB debugging روشن نیست"
+                textSize = 19f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Color.parseColor("#FF9B9B"))
+                gravity = Gravity.CENTER
+            })
+            addView(TextView(context).apply {
+                text = "تا USB debugging روشن نشود، ShareNet فعال نمی‌شود.\n\n" +
+                    "۱) تنظیمات ← درباره گوشی ← «شماره بیلد» را ۷ بار بزنید\n" +
+                    "۲) به گزینه‌های توسعه‌دهنده بروید\n" +
+                    "۳) USB debugging را روشن کنید\n" +
+                    "۴) به این صفحه برگردید"
+                textSize = 14f
+                setTextColor(Color.parseColor("#C9CFDD"))
+                setPadding(0, dp(14), 0, dp(18))
+            })
+            addView(Button(context).apply {
+                text = "باز کردن تنظیمات توسعه‌دهنده"
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(24).toFloat()
+                    setColor(Color.parseColor("#5B6CFF"))
+                }
+                setOnClickListener { openDeveloperSettings() }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(50)))
+        }
+        root.addView(gate, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(24) })
         root.addView(title)
         root.addView(sub)
         root.addView(status)
@@ -185,8 +228,18 @@ class MainActivity : Activity() {
         handleIntent(intent)
     }
 
+    private fun openDeveloperSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+        } catch (e: Exception) {
+            try { startActivity(Intent(Settings.ACTION_DEVICE_INFO_SETTINGS)) }
+            catch (e2: Exception) { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+        }
+    }
+
     private fun handleIntent(i: Intent?) {
-        if (i?.getBooleanExtra("autostart", false) == true && ProxyService.server == null) {
+        if (i?.getBooleanExtra("autostart", false) == true && ProxyService.server == null &&
+            ProxyService.usbDebuggingOn(this)) {
             ProxyService.start(this)
         }
     }
@@ -202,6 +255,12 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
+        val adbOn = ProxyService.usbDebuggingOn(this)
+        if (!adbOn && ProxyService.server != null) ProxyService.stop(this)
+        val vis = if (adbOn) View.VISIBLE else View.GONE
+        gate.visibility = if (adbOn) View.GONE else View.VISIBLE
+        for (v in listOf<View>(title, sub, status, stats, button, hint)) v.visibility = vis
+        if (!adbOn) return
         val s = ProxyService.server
         val running = s != null
         status.text = if (running) "فعال" else "غیرفعال"

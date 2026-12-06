@@ -27,6 +27,11 @@ class ProxyService : Service() {
             if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
         }
 
+        fun usbDebuggingOn(c: Context): Boolean =
+            android.provider.Settings.Global.getInt(
+                c.contentResolver, android.provider.Settings.Global.ADB_ENABLED, 0
+            ) == 1
+
         fun stop(c: Context) {
             c.stopService(Intent(c, ProxyService::class.java))
         }
@@ -42,6 +47,10 @@ class ProxyService : Service() {
             return START_NOT_STICKY
         }
         goForeground()
+        if (!usbDebuggingOn(this)) { // refuse to run without USB debugging
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (server == null) {
             try {
                 val s = Socks5Server(PORT)
@@ -83,7 +92,7 @@ class ProxyService : Service() {
         val n = builder
             .setContentTitle("ShareNet")
             .setContentText("اشتراک اینترنت با کامپیوتر فعال است")
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setSmallIcon(R.drawable.ic_stat_net)
             .setContentIntent(openPi)
             .setOngoing(true)
             .addAction(

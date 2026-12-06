@@ -21,26 +21,72 @@ function render() {
   if (!connected) $('ipbox').classList.add('hidden');
 }
 
+const GATES = {
+  no_device: {
+    badge: '!', cls: '', title: 'USB debugging روشن نیست؟',
+    text: 'گوشی پیدا نشد. تا گوشی با USB debugging روشن وصل نشود، ShareNet فعال نمی‌شود.',
+    steps: [
+      'روی گوشی: تنظیمات ← درباره گوشی ← «شماره بیلد» (Build number) را ۷ بار بزنید تا گزینه‌های توسعه‌دهنده فعال شود',
+      'تنظیمات ← گزینه‌های توسعه‌دهنده (Developer options) ← <b>USB debugging</b> را روشن کنید',
+      'گوشی را با کابل <b>داده</b> (نه فقط شارژ) به PC وصل کنید و حالت USB را روی File Transfer بگذارید',
+      'اگر باز هم پیدا نشد، درایور USB گوشی (یا Google USB Driver) را روی ویندوز نصب کنید',
+    ],
+  },
+  unauthorized: {
+    badge: '!', cls: '', title: 'اجازه دسترسی را تایید کنید',
+    text: 'گوشی وصل است ولی هنوز اجازه نداده‌اید.',
+    steps: [
+      'صفحه گوشی را روشن و قفل را باز کنید',
+      'در پیام «Allow USB debugging?» گزینه <b>Always allow from this computer</b> را تیک بزنید و Allow را بزنید',
+    ],
+  },
+  no_app: {
+    badge: '↓', cls: 'info', title: 'اپ روی گوشی نصب نیست',
+    text: 'گوشی آماده است. اپ ShareNet را روی گوشی نصب کنید (حدود ۱ مگابایت).',
+    steps: [],
+  },
+};
+
+function showGate(kind) {
+  const g = GATES[kind];
+  $('gate').classList.remove('hidden');
+  $('stage').classList.add('hidden');
+  $('cards').classList.add('hidden');
+  $('gateBadge').textContent = g.badge;
+  $('gateBadge').className = 'gate-badge ' + g.cls;
+  $('gateTitle').textContent = g.title;
+  $('gateText').textContent = g.text;
+  $('gateSteps').innerHTML = g.steps.map((x) => `<li><span>${x}</span></li>`).join('');
+  $('install').classList.toggle('hidden', kind !== 'no_app');
+  $('recheck').classList.toggle('hidden', kind === 'no_app');
+}
+function showMain() {
+  $('gate').classList.add('hidden');
+  $('stage').classList.remove('hidden');
+  $('cards').classList.remove('hidden');
+}
+
 async function refresh() {
   if (busy) return;
   try {
     const s = await invoke('status');
     connected = s.connected;
-    const ph = $('dotPhone'), ap = $('dotApp');
-    if (s.device_state === 'ready') {
-      ph.className = 'dot ok'; $('txtPhone').textContent = 'متصل: ' + s.device;
-    } else if (s.device_state === 'unauthorized') {
-      ph.className = 'dot bad'; $('txtPhone').textContent = 'روی گوشی USB debugging را تایید کنید';
-    } else {
-      ph.className = 'dot bad'; $('txtPhone').textContent = 'گوشی پیدا نشد';
-    }
-    const ready = s.device_state === 'ready';
-    ap.className = 'dot ' + (ready ? (s.app_installed ? 'ok' : 'bad') : '');
-    $('txtApp').textContent = !ready ? '—' : (s.app_installed ? 'نصب شده' : 'نصب نیست');
-    $('install').classList.toggle('hidden', !(ready && !s.app_installed));
+    if (s.dropped) showError('ارتباط با گوشی قطع شد و اتصال بسته شد');
+    if (connected || (s.device_state === 'ready' && s.app_installed)) {
+      showMain();
+      $('txtPhone').textContent = s.device ? 'متصل: ' + s.device : 'متصل';
+    } else if (s.device_state === 'unauthorized') showGate('unauthorized');
+    else if (s.device_state === 'ready') showGate('no_app');
+    else showGate('no_device');
     render();
   } catch (e) { /* ignore transient errors */ }
 }
+
+$('recheck').addEventListener('click', async () => {
+  const b = $('recheck'); b.disabled = true; b.textContent = 'در حال بررسی…';
+  await refresh();
+  b.disabled = false; b.textContent = 'بررسی دوباره';
+});
 
 $('orb').addEventListener('click', async () => {
   if (busy) return;
