@@ -94,6 +94,8 @@ class ProxyService : Service() {
             .setContentText("اینترنت گوشی در دسترس کامپیوتره")
             .setColor(0xFFFF7A1A.toInt())
             .setSmallIcon(R.drawable.ic_stat_net)
+            .setLargeIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
+            .setColorized(true)
             .setContentIntent(openPi)
             .setOngoing(true)
             .addAction(

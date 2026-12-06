@@ -24,10 +24,11 @@ ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\..\dist
 OutputBaseFilename=ShareNet-Windows-Setup
 SetupIconFile=..\..\assets\icon.ico
-UninstallDisplayIcon={app}\ShareNet.exe
+UninstallDisplayIcon={app}\ShareNet-orange.ico
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+ChangesAssociations=yes
 CloseApplications=yes
 RestartApplications=no
 
@@ -39,6 +40,7 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 
 [Files]
 Source: "..\build\stage\ShareNet.exe";          DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\assets\icon.ico";                DestDir: "{app}"; DestName: "ShareNet-orange.ico"; Flags: ignoreversion
 Source: "..\build\stage\tun2proxy-bin.exe";     DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\stage\wintun.dll";            DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\stage\adb.exe";               DestDir: "{app}"; Flags: ignoreversion
@@ -47,11 +49,13 @@ Source: "..\build\stage\AdbWinUsbApi.dll";      DestDir: "{app}"; Flags: ignorev
 Source: "..\build\stage\sharenet.apk";          DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\ShareNet";           Filename: "{app}\ShareNet.exe"
+Name: "{group}\ShareNet";           Filename: "{app}\ShareNet.exe"; IconFilename: "{app}\ShareNet-orange.ico"
 Name: "{group}\Uninstall ShareNet"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\ShareNet";     Filename: "{app}\ShareNet.exe"; Tasks: desktopicon
+Name: "{autodesktop}\ShareNet";     Filename: "{app}\ShareNet.exe"; IconFilename: "{app}\ShareNet-orange.ico"; Tasks: desktopicon
 
 [Run]
+; refresh the Windows icon cache so an old icon is not shown
+Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden skipifdoesntexist
 Filename: "{app}\ShareNet.exe"; Description: "Launch ShareNet"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
