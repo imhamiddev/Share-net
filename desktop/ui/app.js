@@ -1,26 +1,4 @@
-const TOKEN = '__TOKEN__';
-const APP_VERSION = '__VERSION__';
-
-async function api(path, post) {
-  const r = await fetch(path, post ? { method: 'POST', headers: { 'X-Token': TOKEN } } : {});
-  const j = await r.json();
-  if (j.ok === false) {
-    const err = new Error(j.error || 'خطا');
-    err.toString = () => err.message;
-    throw err;
-  }
-  return j;
-}
-async function invoke(cmd, args) {
-  switch (cmd) {
-    case 'status': return api('/api/status');
-    case 'connect': return api('/api/connect', true);
-    case 'disconnect': return api('/api/disconnect', true);
-    case 'install_phone_app': return api('/api/install', true);
-    case 'app_version': return APP_VERSION;
-    case 'download_and_run_update': window.open(args.url, '_blank'); return;
-  }
-}
+const { invoke } = window.__TAURI__.core;
 const $ = (id) => document.getElementById(id);
 let connected = false, busy = false;
 
@@ -117,61 +95,6 @@ $('orb').addEventListener('click', async () => {
     setBusy(true, 'در حال قطع…');
     try { await invoke('disconnect'); } catch (e) { showError(String(e)); }
     connected = false; setBusy(false); render(); refresh();
-    return;
-  }
-  setBusy(true, 'در حال اتصال…');
-  try {
-    const info = await invoke('connect');
-    connected = true;
-    if (info.ip) { $('ip').textContent = info.ip; $('ipbox').classList.remove('hidden'); }
-  } catch (e) { showError(String(e)); connected = false; }
-  setBusy(false); render();
-});
-
-$('install').addEventListener('click', async () => {
-  showError(''); setBusy(true, 'در حال نصب روی گوشی…');
-  try { await invoke('install_phone_app'); } catch (e) { showError(String(e)); }
-  setBusy(false); refresh();
-});
-
-// ---- update check (every time the app opens)
-const REPO = 'imhamiddev/Share-net';
-function newer(a, b) { // is version a newer than b ?
-  const p = (v) => v.replace(/^v/, '').split('.').map((x) => parseInt(x, 10) || 0);
-  const x = p(a), y = p(b);
-  for (let i = 0; i < Math.max(x.length, y.length); i++) {
-    if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0);
-  }
-  return false;
-}
-let updateUrl = null;
-async function checkUpdate() {
-  try {
-    const cur = await invoke('app_version');
-    const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, { headers: { Accept: 'application/vnd.github+json' } });
-    if (!r.ok) return;
-    const rel = await r.json();
-    const asset = (rel.assets || []).find((a) => a.name.toLowerCase().endsWith('.exe'));
-    if (asset && newer(rel.tag_name, cur)) {
-      updateUrl = asset.browser_download_url;
-      $('updateText').textContent = `نسخه جدید ${rel.tag_name} موجود است (نسخه شما ${cur})`;
-      $('update').classList.remove('hidden');
-    }
-  } catch (e) { /* offline: ignore */ }
-}
-$('updateBtn').addEventListener('click', () => {
-  if (!updateUrl) return;
-  window.open(updateUrl, '_blank');
-  $('updateText').textContent = 'دانلود شروع شد. بعد از دانلود، برنامه را ببندید و فایل نصب را اجرا کنید';
-});
-
-$('exit').addEventListener('click', async (e) => {
-  e.preventDefault();
-  try { await api('/api/exit', true); } catch (err) { /* ignore */ }
-  document.body.innerHTML = '<div style="padding:40px;text-align:center;color:#8a94a8;font-family:sans-serif">برنامه بسته شد. می‌توانید این صفحه را ببندید.</div>';
-});
-
-render(); refresh();
     return;
   }
   setBusy(true, 'در حال اتصال…');
