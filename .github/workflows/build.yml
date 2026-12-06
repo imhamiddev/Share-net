@@ -51,7 +51,7 @@ jobs:
           name: sharenet-apk
           path: desktop/build/stage
 
-      - name: Fetch adb, tun2proxy, Wintun, the offline WebView2 runtime and the VC++ runtime
+      - name: Fetch adb, tun2proxy and Wintun
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -70,33 +70,26 @@ jobs:
             Expand-Archive wt.zip -DestinationPath wt
             Copy-Item wt/wintun/bin/amd64/wintun.dll $stage
           }
-          # Standalone (offline) WebView2 runtime, x64 - the installer carries it so no internet is needed
-          Invoke-WebRequest "https://go.microsoft.com/fwlink/?linkid=2124701" -OutFile "$stage/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
-          Invoke-WebRequest "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile "$stage/vc_redist.x64.exe"
           Get-ChildItem $stage | Select-Object Name, Length
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: desktop/src-tauri
-      - name: Build the app (no bundle - Inno Setup packages it)
+          workspaces: desktop
+      - name: Build the app (Slint, no WebView2 - Inno Setup packages it)
         working-directory: desktop
         shell: pwsh
         run: |
-          npm install
-          npx tauri icon ../assets/icon.png
-          npx tauri build --no-bundle
-          if ($LASTEXITCODE -ne 0) { throw "tauri build failed" }
-          Copy-Item src-tauri/target/release/sharenet.exe build/stage/ShareNet.exe
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+          Copy-Item target/release/sharenet.exe build/stage/ShareNet.exe
+          Get-Item build/stage/ShareNet.exe | Select-Object Name, Length
 
       - name: Build offline installer (Inno Setup)
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
-          $ver = (Select-String -Path desktop/src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $ver = (Select-String -Path desktop/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" desktop/installer/ShareNet.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
           Get-ChildItem dist

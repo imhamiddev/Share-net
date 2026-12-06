@@ -1,0 +1,617 @@
+import "fonts/Vazirmatn-Regular.ttf";
+import "fonts/Vazirmatn-Bold.ttf";
+
+global Palette {
+    out property <color> card: #FFF6EE;
+    out property <color> line: #F6E4D4;
+    out property <color> text: #1F2330;
+    out property <color> mute: #7C8190;
+    out property <color> dim: #A9ADB8;
+    out property <color> acc: #FF7A1A;
+    out property <color> lo: #FF6200;
+    out property <color> soft: #FFE9D6;
+}
+
+component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 48px;
+    min-width: 220px;
+    border-radius: 16px;
+    background: @linear-gradient(135deg, #FFA040 0%, #FF6200 100%);
+    opacity: !root.enabled ? 0.55 : (ta.pressed ? 0.82 : (ta.has-hover ? 0.93 : 1.0));
+    animate opacity { duration: 120ms; }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        text: root.text;
+        color: white;
+        font-size: 15px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component GhostButton inherits Rectangle {
+    in property <string> text;
+    callback clicked;
+    height: 46px;
+    border-radius: 16px;
+    border-width: 1px;
+    border-color: Palette.line;
+    background: ta.has-hover ? Palette.card : transparent;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        text: root.text;
+        color: Palette.mute;
+        font-size: 14px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component SoftButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 32px;
+    width: 96px;
+    border-radius: 12px;
+    background: ta.has-hover ? #FFDDC0 : Palette.soft;
+    opacity: root.enabled ? 1.0 : 0.55;
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        text: root.text;
+        color: Palette.lo;
+        font-size: 12.5px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component Orb inherits Rectangle {
+    in property <bool> on;
+    in property <bool> busy;
+    callback clicked;
+    width: 250px;
+    height: 250px;
+
+    property <float> t: animation-tick() / 1s;
+    property <float> p1: Math.mod(t, 2.8) / 2.8;
+    property <float> p2: Math.mod(t + 1.4, 2.8) / 2.8;
+    property <angle> a0: (t * 360) * 1deg;
+    property <angle> a1: a0 + 270deg;
+
+    // pulsing rings
+    Rectangle {
+        width: 176px * (1 + 0.6 * root.p1);
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        border-width: 1.5px;
+        border-color: Palette.acc.with-alpha((root.on ? 0.42 : 0.16) * (1 - root.p1));
+    }
+    Rectangle {
+        width: 176px * (1 + 0.6 * root.p2);
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: self.width / 2;
+        border-width: 1.5px;
+        border-color: Palette.acc.with-alpha((root.on ? 0.42 : 0.16) * (1 - root.p2));
+    }
+
+    // soft glow when connected
+    Rectangle {
+        width: 200px;
+        height: 200px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 100px;
+        background: #FF7A1A22;
+        opacity: root.on ? 1.0 : 0.0;
+        animate opacity { duration: 450ms; }
+    }
+
+    // the orb itself: grey when off, orange gradient when on
+    Rectangle {
+        width: 176px;
+        height: 176px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 88px;
+        background: #F4EFEA;
+        border-width: 1px;
+        border-color: #FFFFFFB3;
+    }
+    Rectangle {
+        width: 176px;
+        height: 176px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 88px;
+        background: @linear-gradient(145deg, #FFA040 0%, #FF6200 100%);
+        opacity: root.on ? 1.0 : 0.0;
+        animate opacity { duration: 450ms; }
+    }
+
+    // power icon
+    Path {
+        width: 70px;
+        height: 70px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M12 2.8 L12 11.2 M6.3 6.3 A8 8 0 1 0 17.7 6.3";
+        stroke: root.on ? #FFFFFF : #B9AFA5;
+        stroke-width: 2.2;
+        stroke-line-cap: round;
+        fill: transparent;
+    }
+
+    // spinner while busy
+    Path {
+        width: 250px;
+        height: 250px;
+        viewbox-width: 250;
+        viewbox-height: 250;
+        commands: "M " + (125 + 96 * Math.cos(root.a0)) + " " + (125 + 96 * Math.sin(root.a0))
+            + " A 96 96 0 1 1 " + (125 + 96 * Math.cos(root.a1)) + " " + (125 + 96 * Math.sin(root.a1));
+        stroke: Palette.acc;
+        stroke-width: 3.5;
+        stroke-line-cap: round;
+        fill: transparent;
+        opacity: root.busy ? 1.0 : 0.0;
+        animate opacity { duration: 250ms; }
+    }
+
+    TouchArea {
+        width: 176px;
+        height: 176px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        enabled: !root.busy;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "ShareNet";
+    icon: @image-url("../../assets/icon.png");
+    width: 420px;
+    height: 700px;
+    min-width: 420px;
+    max-width: 420px;
+    min-height: 700px;
+    max-height: 700px;
+    background: #FFFFFF;
+    default-font-family: "Vazirmatn";
+    default-font-size: 14px;
+
+    // 0 = main screen, 1 = "something is missing" gate
+    in-out property <int> view: 0;
+    in-out property <bool> connected: false;
+    in-out property <bool> busy: false;
+    in-out property <bool> dev-ok: false;
+    in-out property <string> title-text: "قطعه";
+    in-out property <string> sub-text: "گوشی رو با کابل وصل کن و دکمه رو بزن";
+    in-out property <string> phone-text: "—";
+    in-out property <string> ip-text: "—";
+    in-out property <bool> ip-visible: false;
+    in-out property <string> error-text: "";
+    in-out property <bool> error-info: false;
+
+    in-out property <string> gate-kind: "";
+    in-out property <string> gate-icon: "!";
+    in-out property <string> gate-title: "";
+    in-out property <string> gate-text: "";
+    in-out property <[string]> gate-steps: [];
+    in-out property <string> recheck-text: "یه بار دیگه چک کن";
+    in-out property <string> install-text: "نصب روی گوشی";
+
+    in-out property <bool> update-visible: false;
+    in-out property <string> update-text: "نسخه جدید اومده";
+
+    in-out property <bool> modal-visible: false;
+    in-out property <string> modal-text: "";
+    in-out property <string> modal-ok-text: "بستن برنامه";
+
+    callback orb-clicked();
+    callback recheck-clicked();
+    callback install-clicked();
+    callback admin-clicked();
+    callback update-clicked();
+    callback modal-ok();
+    callback modal-cancel();
+
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape && root.modal-visible) {
+                root.modal-cancel();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // soft orange glow at the top
+    Rectangle {
+        y: 0px;
+        height: 220px;
+        background: @linear-gradient(180deg, #FF9A3D29 0%, #FF9A3D00 100%);
+    }
+
+    VerticalLayout {
+        padding-left: 22px;
+        padding-right: 22px;
+        padding-top: 22px;
+        padding-bottom: 14px;
+        spacing: 0px;
+
+        // ---- header
+        VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 9px;
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 10px;
+                    background: @linear-gradient(145deg, #FFA040 0%, #FF6200 100%);
+                    Path {
+                        width: 18px;
+                        height: 18px;
+                        x: 6px;
+                        y: 6px;
+                        viewbox-width: 24;
+                        viewbox-height: 24;
+                        commands: "M12 3.5 L12 11.5 M7 6.6 A7 7 0 1 0 17 6.6";
+                        stroke: white;
+                        stroke-width: 2.4;
+                        stroke-line-cap: round;
+                        fill: transparent;
+                    }
+                }
+                Text {
+                    text: "ShareNet";
+                    font-size: 22px;
+                    font-weight: 700;
+                    color: Palette.text;
+                    vertical-alignment: center;
+                }
+            }
+            Text {
+                text: "اینترنت گوشی، روی کل کامپیوتر";
+                color: Palette.mute;
+                font-size: 13px;
+                horizontal-alignment: center;
+            }
+        }
+
+        // ---- update banner
+        if root.update-visible : VerticalLayout {
+            padding-top: 14px;
+            Rectangle {
+                height: 50px;
+                background: Palette.card;
+                border-width: 1px;
+                border-color: Palette.line;
+                border-radius: 16px;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 14px;
+                    alignment: space-between;
+                    VerticalLayout {
+                        alignment: center;
+                        SoftButton {
+                            text: "بروزرسانی";
+                            enabled: !root.busy;
+                            clicked => { root.update-clicked(); }
+                        }
+                    }
+                    Text {
+                        text: root.update-text;
+                        color: Palette.text;
+                        font-size: 13px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // ---- content
+        Rectangle {
+            vertical-stretch: 1;
+
+            if root.view == 0 : VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                HorizontalLayout {
+                    alignment: center;
+                    Orb {
+                        on: root.connected;
+                        busy: root.busy;
+                        clicked => { root.orb-clicked(); }
+                    }
+                }
+                Text {
+                    text: root.title-text;
+                    font-size: 28px;
+                    font-weight: 700;
+                    color: root.connected ? Palette.lo : Palette.text;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    Text {
+                        text: root.sub-text;
+                        color: Palette.mute;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                        max-width: 310px;
+                    }
+                }
+                if root.ip-visible : HorizontalLayout {
+                    alignment: center;
+                    padding-top: 16px;
+                    Rectangle {
+                        height: 38px;
+                        background: Palette.card;
+                        border-width: 1px;
+                        border-color: Palette.line;
+                        border-radius: 19px;
+                        HorizontalLayout {
+                            padding-left: 20px;
+                            padding-right: 20px;
+                            spacing: 12px;
+                            Text {
+                                text: root.ip-text;
+                                color: Palette.lo;
+                                font-size: 15px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: "آیپی تو";
+                                color: Palette.mute;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.view == 1 : VerticalLayout {
+                padding-top: 12px;
+                spacing: 10px;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 74px;
+                        height: 74px;
+                        border-radius: 37px;
+                        background: Palette.soft;
+                        Text {
+                            text: root.gate-icon;
+                            font-size: 34px;
+                            font-weight: 700;
+                            color: Palette.lo;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+                Text {
+                    text: root.gate-title;
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: Palette.text;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    alignment: center;
+                    Text {
+                        text: root.gate-text;
+                        color: Palette.mute;
+                        font-size: 13.5px;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                        max-width: 340px;
+                    }
+                }
+                for step[i] in root.gate-steps : Rectangle {
+                    background: Palette.card;
+                    border-width: 1px;
+                    border-color: Palette.line;
+                    border-radius: 14px;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 11px;
+                        Text {
+                            text: step;
+                            wrap: word-wrap;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            font-size: 13px;
+                            color: #4A4F5E;
+                            horizontal-stretch: 1;
+                        }
+                        VerticalLayout {
+                            alignment: start;
+                            Rectangle {
+                                width: 23px;
+                                height: 23px;
+                                border-radius: 12px;
+                                background: @linear-gradient(145deg, #FFA040 0%, #FF6200 100%);
+                                Text {
+                                    text: ["۱", "۲", "۳", "۴", "۵"][i];
+                                    color: white;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    alignment: center;
+                    if root.gate-kind == "no_device" || root.gate-kind == "unauthorized" : PrimaryButton {
+                        text: root.recheck-text;
+                        enabled: root.recheck-text == "یه بار دیگه چک کن";
+                        clicked => { root.recheck-clicked(); }
+                    }
+                    if root.gate-kind == "no_app" : PrimaryButton {
+                        text: root.install-text;
+                        enabled: !root.busy;
+                        clicked => { root.install-clicked(); }
+                    }
+                    if root.gate-kind == "admin" : PrimaryButton {
+                        text: "اجرا با دسترسی ادمین";
+                        clicked => { root.admin-clicked(); }
+                    }
+                }
+            }
+        }
+
+        // ---- phone card
+        if root.view == 0 : Rectangle {
+            height: 64px;
+            background: Palette.card;
+            border-width: 1px;
+            border-color: Palette.line;
+            border-radius: 18px;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 13px;
+                Text {
+                    text: root.phone-text;
+                    color: Palette.mute;
+                    font-size: 12px;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: "گوشی";
+                    color: Palette.text;
+                    font-size: 14px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: root.dev-ok ? Palette.acc : #CFC7BF;
+                    }
+                }
+            }
+        }
+
+        // ---- error / info note
+        if root.error-text != "" : VerticalLayout {
+            padding-top: 12px;
+            Rectangle {
+                background: root.error-info ? Palette.card : #FFF0EC;
+                border-width: 1px;
+                border-color: root.error-info ? Palette.line : #FAD4CB;
+                border-radius: 14px;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    Text {
+                        text: root.error-text;
+                        wrap: word-wrap;
+                        font-size: 13px;
+                        color: root.error-info ? #9A4A06 : #B3341F;
+                        horizontal-alignment: right;
+                    }
+                }
+            }
+        }
+
+        Text {
+            text: "USB debugging روشن باشه";
+            color: Palette.dim;
+            font-size: 11px;
+            horizontal-alignment: center;
+        }
+    }
+
+    // ---- close confirmation
+    if root.modal-visible : Rectangle {
+        background: #1F233061;
+        TouchArea {
+            clicked => { root.modal-cancel(); }
+        }
+        Rectangle {
+            width: 340px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: white;
+            border-radius: 24px;
+            TouchArea { }
+            VerticalLayout {
+                padding: 22px;
+                padding-top: 26px;
+                spacing: 8px;
+                Text {
+                    text: "از ShareNet خارج می‌شی؟";
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: Palette.text;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.modal-text;
+                    wrap: word-wrap;
+                    color: Palette.mute;
+                    font-size: 13.5px;
+                    horizontal-alignment: center;
+                }
+                Rectangle { height: 8px; }
+                PrimaryButton {
+                    text: root.modal-ok-text;
+                    clicked => { root.modal-ok(); }
+                }
+                GhostButton {
+                    text: "لغو";
+                    clicked => { root.modal-cancel(); }
+                }
+            }
+        }
+    }
+}
