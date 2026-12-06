@@ -1,0 +1,15 @@
+[package]
+name = "sharenet"
+version = "1.1.0"
+edition = "2021"
+description = "Share your phone's internet (and VPN) with your whole PC over USB"
+
+[build-dependencies]
+winres = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

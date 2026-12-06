@@ -40,58 +40,79 @@ jobs:
           name: sharenet-apk
           path: sharenet.apk
 
-  desktop:
+  windows:
     needs: android
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           name: sharenet-apk
-          path: desktop/src-tauri/bin
-      - name: Fetch adb, tun2proxy and wintun
+          path: desktop/build/common
+
+      # Rust 1.77.2 = last toolchain whose std still runs on Windows 7 (see desktop/rust-toolchain.toml)
+      - uses: dtolnay/rust-toolchain@1.77.2
+        with:
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
+      - name: Build ShareNet.exe (x64 + x86)
+        working-directory: desktop
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          $bin = "desktop/src-tauri/bin"
-          New-Item -ItemType Directory -Force $bin | Out-Null
-          Invoke-WebRequest https://dl.google.com/android/repository/platform-tools-latest-windows.zip -OutFile pt.zip
-          Expand-Archive pt.zip -DestinationPath pt
-          Copy-Item pt/platform-tools/adb.exe, pt/platform-tools/AdbWinApi.dll, pt/platform-tools/AdbWinUsbApi.dll $bin
-          gh release download --repo tun2proxy/tun2proxy --pattern "tun2proxy-x86_64-pc-windows-msvc.zip" --dir t2p
-          Expand-Archive (Get-ChildItem t2p/*.zip).FullName -DestinationPath t2p/x
-          Copy-Item (Get-ChildItem t2p/x -Recurse -Filter tun2proxy-bin.exe | Select-Object -First 1).FullName $bin
-          $w = Get-ChildItem t2p/x -Recurse -Filter wintun.dll | Select-Object -First 1
-          if ($w) { Copy-Item $w.FullName $bin } else {
-            Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wt.zip
-            Expand-Archive wt.zip -DestinationPath wt
-            Copy-Item wt/wintun/bin/amd64/wintun.dll $bin
+          foreach ($t in @(@('x86_64-pc-windows-msvc','x64'), @('i686-pc-windows-msvc','x86'))) {
+            cargo build --release --target $t[0]
+            if ($LASTEXITCODE -ne 0) { throw "cargo build failed for $($t[0])" }
+            New-Item -ItemType Directory -Force "build/$($t[1])" | Out-Null
+            Copy-Item "target/$($t[0])/release/sharenet.exe" "build/$($t[1])/ShareNet.exe"
           }
-          Get-ChildItem $bin
-      - uses: actions/setup-node@v4
+
+      # Go 1.20 = last Go release that still produces Windows 7 compatible binaries
+      - uses: actions/setup-go@v5
         with:
-          node-version: 20
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-      - name: Install CLI and generate icons
-        working-directory: desktop
+          go-version: "1.20.14"
+      - name: Build tun2socks (x64 + x86)
+        shell: pwsh
         run: |
-          npm install
-          npx tauri icon ../assets/icon.png
-      - name: Build installer
-        working-directory: desktop
-        run: npx tauri build
+          git clone --depth 1 --branch v2.5.2 https://github.com/xjasonlyu/tun2socks.git t2s
+          Push-Location t2s
+          $env:CGO_ENABLED = "0"; $env:GOOS = "windows"
+          foreach ($a in @(@('amd64','x64'), @('386','x86'))) {
+            $env:GOARCH = $a[0]
+            go build -trimpath -ldflags "-s -w" -o "../desktop/build/$($a[1])/tun2socks.exe" .
+            if ($LASTEXITCODE -ne 0) { throw "go build failed for $($a[0])" }
+          }
+          Pop-Location
+
+      - name: Fetch adb (r33, still runs on Windows 7) and Wintun
+        shell: pwsh
+        run: |
+          $c = "desktop/build/common"
+          Invoke-WebRequest https://dl.google.com/android/repository/platform-tools_r33.0.3-windows.zip -OutFile pt.zip
+          Expand-Archive pt.zip -DestinationPath pt
+          Copy-Item pt/platform-tools/adb.exe, pt/platform-tools/AdbWinApi.dll, pt/platform-tools/AdbWinUsbApi.dll $c
+          Invoke-WebRequest https://www.wintun.net/builds/wintun-0.14.1.zip -OutFile wt.zip
+          Expand-Archive wt.zip -DestinationPath wt
+          Copy-Item wt/wintun/bin/amd64/wintun.dll desktop/build/x64/wintun.dll
+          Copy-Item wt/wintun/bin/x86/wintun.dll desktop/build/x86/wintun.dll
+          Get-ChildItem desktop/build -Recurse | Select-Object FullName, Length
+
+      - name: Build offline installer (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $ver = (Select-String -Path desktop/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" desktop/installer/ShareNet.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          Get-ChildItem dist
+
       - uses: actions/upload-artifact@v4
         with:
           name: sharenet-windows-installer
-          path: desktop/src-tauri/target/release/bundle/nsis/*.exe
+          path: dist/ShareNet-Windows-Setup.exe
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [android, desktop]
+    needs: [android, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -99,9 +120,7 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Name the files
-        run: |
-          mv dist/sharenet.apk dist/ShareNet-Android.apk
-          mv dist/*-setup.exe dist/ShareNet-Windows-Setup.exe
+        run: mv dist/sharenet.apk dist/ShareNet-Android.apk
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

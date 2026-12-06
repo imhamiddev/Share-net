@@ -55,3 +55,7 @@ for k, v in legacy.items():
     save(full(v), f"{RES}/mipmap-{k}/ic_launcher.png")
 for k, v in adaptive.items():
     save(glyph(v, 0.215), f"{RES}/drawable-{k}/ic_launcher_foreground.png")
+
+# Windows .ico (used by the exe, the installer and shortcuts)
+full(256).save(os.path.join(ROOT, "assets/icon.ico"),
+               sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])

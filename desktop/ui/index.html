@@ -4,9 +4,15 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ShareNet</title>
-  <link rel="stylesheet" href="style.css" />
+  <link rel="icon" href="/icon.png" />
+  <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
+  <script>
+    if (!window.fetch || !window.Promise) {
+      document.write('<div style="padding:30px;font-family:sans-serif;color:#fff;background:#0b0f1a;line-height:2">مرورگر شما قدیمی است. لطفاً Chrome، Firefox یا Edge را مرورگر پیش‌فرض ویندوز کنید و دوباره ShareNet را باز کنید.</div>');
+    }
+  </script>
   <div class="glow"></div>
   <main>
     <div id="update" class="update hidden">
@@ -41,8 +47,8 @@
     </section>
 
     <p id="error" class="error hidden"></p>
-    <footer>USB debugging روشن باشد • این برنامه نیاز به دسترسی ادمین دارد</footer>
+    <footer>نسخه __VERSION__ • <a href="#" id="exit">خروج از برنامه</a></footer>
   </main>
-  <script src="app.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>
