@@ -2,10 +2,16 @@
 
 slint::include_modules!();
 
+mod settings;
+mod tray;
+mod winfw;
+
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,9 +19,22 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 
+use settings::Settings;
+
 const PORT: u16 = 1080;
+/// UDP gateway on the phone (see UdpGateway.kt); tun2proxy talks to it with --udpgw-server.
+const UDP_PORT: u16 = 7300;
 const PKG: &str = "dev.imhamiddev.sharenet";
 const REPO: &str = "imhamiddev/Share-net";
+
+/// Serial of the phone the user picked (None = no phone chosen yet). Every adb call targets it.
+static SELECTED: Mutex<Option<String>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct Dev {
+    serial: String,
+    name: String,
+}
 
 struct AppState {
     tunnel: Mutex<Option<Child>>,
@@ -23,6 +42,11 @@ struct AppState {
     missing: AtomicU32,
     /// consecutive status checks in which the phone's proxy stopped answering while connected
     proxy_missing: AtomicU32,
+    /// a connection is up and nobody asked to end it (if the tunnel dies now, that is a drop)
+    expected: AtomicBool,
+    /// the kill-switch firewall rule is in place right now
+    killed: AtomicBool,
+    settings: Mutex<Settings>,
 }
 
 struct Shared {
@@ -30,6 +54,11 @@ struct Shared {
     busy: AtomicBool,
     admin: bool,
     update_url: Mutex<Option<String>>,
+    /// phones seen by the last status check (for the picker)
+    devs: Mutex<Vec<Dev>>,
+    ip_busy: AtomicBool,
+    diag_busy: AtomicBool,
+    last_report: Mutex<String>,
 }
 
 #[derive(Default)]
@@ -37,16 +66,31 @@ struct Status {
     /// "no_device" | "unauthorized" | "ready"
     device_state: String,
     device: Option<String>,
+    devices: Vec<Dev>,
     app_installed: bool,
     connected: bool,
     /// true when the tunnel was closed because the phone was unplugged
     dropped: bool,
-    /// "device" (phone unplugged) | "phone_stopped" (sharing switched off on the phone)
+    /// "device" (phone unplugged) | "phone_stopped" (sharing switched off on the phone) | "tunnel"
     dropped_reason: String,
+    kill_active: bool,
+}
+
+struct ConnectInfo {
+    ip: Option<String>,
+    country: Option<String>,
+    /// None = UDP switched off in settings, Some(false) = the phone app could not do it
+    udp: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+struct PhoneStats {
+    up: u64,
+    down: u64,
 }
 
 // ---------------------------------------------------------------------------------------------
-// System side (adb, tunnel, updates) - same logic as the old Tauri backend
+// System side (adb, tunnel, updates)
 // ---------------------------------------------------------------------------------------------
 
 fn hide(c: &mut Command) -> &mut Command {
@@ -79,6 +123,13 @@ fn adb(args: &[&str]) -> Result<String, String> {
     let exe = find_tool("adb.exe")?;
     let mut c = Command::new(exe);
     hide(&mut c);
+    let first = args.first().copied().unwrap_or("");
+    if !matches!(first, "devices" | "start-server" | "kill-server") {
+        let sel = SELECTED.lock().unwrap().clone();
+        if let Some(s) = sel {
+            c.args(["-s", s.as_str()]);
+        }
+    }
     let out = c
         .args(args)
         .stdin(Stdio::null())
@@ -96,28 +147,64 @@ fn adb(args: &[&str]) -> Result<String, String> {
     }
 }
 
-fn device_state() -> (String, Option<String>) {
+struct Scan {
+    ready: Vec<Dev>,
+    unauthorized: bool,
+}
+
+fn scan_devices() -> Scan {
     let _ = adb(&["start-server"]);
-    let list = match adb(&["devices"]) {
-        Ok(l) => l,
-        Err(_) => return ("no_device".into(), None),
-    };
+    let mut ready: Vec<Dev> = Vec::new();
     let mut unauthorized = false;
-    for line in list.lines().skip(1) {
-        let mut it = line.split_whitespace();
-        if let (Some(serial), Some(state)) = (it.next(), it.next()) {
+    if let Ok(list) = adb(&["devices", "-l"]) {
+        for line in list.lines().skip_while(|l| !l.starts_with("List of devices")).skip(1) {
+            let mut it = line.split_whitespace();
+            let (Some(serial), Some(state)) = (it.next(), it.next()) else { continue };
             match state {
-                "device" => return ("ready".into(), Some(serial.to_string())),
+                "device" => {
+                    let name = line
+                        .split_whitespace()
+                        .find_map(|t| t.strip_prefix("model:"))
+                        .map(|m| m.replace('_', " "))
+                        .unwrap_or_else(|| serial.to_string());
+                    ready.push(Dev { serial: serial.to_string(), name });
+                }
                 "unauthorized" => unauthorized = true,
                 _ => {}
             }
         }
     }
-    if unauthorized {
-        ("unauthorized".into(), None)
-    } else {
-        ("no_device".into(), None)
+    // two phones of the same model: tell them apart by the end of the serial number
+    let names: Vec<String> = ready.iter().map(|d| d.name.clone()).collect();
+    for d in ready.iter_mut() {
+        if names.iter().filter(|n| **n == d.name).count() > 1 {
+            let tail: String = d.serial.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+            d.name = format!("{} ({tail})", d.name);
+        }
     }
+    Scan { ready, unauthorized }
+}
+
+/// (state, the phone in use, every ready phone). While a connection is up we never switch phones:
+/// if the chosen one disappears, the state is not "ready" even when another phone is plugged in.
+fn device_status(connected: bool) -> (String, Option<Dev>, Vec<Dev>) {
+    let scan = scan_devices();
+    let sel = SELECTED.lock().unwrap().clone();
+    let mut chosen = sel
+        .as_ref()
+        .and_then(|s| scan.ready.iter().find(|d| &d.serial == s).cloned());
+    if chosen.is_none() && !connected {
+        chosen = scan.ready.first().cloned();
+        *SELECTED.lock().unwrap() = chosen.as_ref().map(|d| d.serial.clone());
+    }
+    let ds = if chosen.is_some() {
+        "ready"
+    } else if scan.unauthorized {
+        "unauthorized"
+    } else {
+        "no_device"
+    };
+    (ds.to_string(), chosen, scan.ready)
 }
 
 fn socks_probe() -> bool {
@@ -133,8 +220,46 @@ fn socks_probe() -> bool {
     s.read_exact(&mut b).is_ok() && b == [5, 0]
 }
 
-/// Ask the outside world for our IP *through the phone's proxy* (not through the TUN).
-fn fetch_ip_via_proxy() -> Option<String> {
+/// Does the phone's UDP gateway answer a keep-alive frame?
+fn udpgw_probe() -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], UDP_PORT).into();
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(1500)));
+    // LEN=3, FLAGS=keep-alive, CONN_ID=0
+    if s.write_all(&[0, 3, 0x01, 0, 0]).is_err() {
+        return false;
+    }
+    let mut b = [0u8; 5];
+    s.read_exact(&mut b).is_ok() && b == [0, 3, 0x01, 0, 0]
+}
+
+/// Byte counters from the phone (private SOCKS command 0x80). None on an old phone app.
+fn fetch_stats() -> Option<PhoneStats> {
+    let addr: SocketAddr = ([127, 0, 0, 1], PORT).into();
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).ok()?;
+    s.set_read_timeout(Some(Duration::from_millis(1500))).ok()?;
+    s.write_all(&[5, 1, 0]).ok()?;
+    let mut b = [0u8; 2];
+    s.read_exact(&mut b).ok()?;
+    if b != [5, 0] {
+        return None;
+    }
+    s.write_all(&[5, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]).ok()?;
+    // 10-byte reply header + up(8) down(8) active(4) udp flows(4) started(8)
+    let mut r = [0u8; 42];
+    s.read_exact(&mut r).ok()?;
+    if r[1] != 0 {
+        return None;
+    }
+    let up = u64::from_be_bytes(r[10..18].try_into().ok()?);
+    let down = u64::from_be_bytes(r[18..26].try_into().ok()?);
+    Some(PhoneStats { up, down })
+}
+
+/// Plain-HTTP GET *through the phone's proxy* (not through the TUN). Returns the body.
+fn proxy_http_get(host: &str, path: &str) -> Option<String> {
     let addr: SocketAddr = ([127, 0, 0, 1], PORT).into();
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(8))).ok()?;
@@ -145,9 +270,9 @@ fn fetch_ip_via_proxy() -> Option<String> {
     if b != [5, 0] {
         return None;
     }
-    let host = b"api.ipify.org";
-    let mut req = vec![5, 1, 0, 3, host.len() as u8];
-    req.extend_from_slice(host);
+    let hb = host.as_bytes();
+    let mut req = vec![5, 1, 0, 3, hb.len() as u8];
+    req.extend_from_slice(hb);
     req.extend_from_slice(&80u16.to_be_bytes());
     s.write_all(&req).ok()?;
     let mut r = [0u8; 10];
@@ -155,15 +280,39 @@ fn fetch_ip_via_proxy() -> Option<String> {
     if r[1] != 0 {
         return None;
     }
-    s.write_all(b"GET / HTTP/1.1\r\nHost: api.ipify.org\r\nConnection: close\r\n\r\n")
-        .ok()?;
+    // HTTP/1.0 so the answer is never chunked
+    s.write_all(
+        format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: ShareNet\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .ok()?;
     let mut body = String::new();
     s.read_to_string(&mut body).ok()?;
-    let ip = body.rsplit("\r\n\r\n").next()?.trim().to_string();
-    if ip.is_empty() || ip.len() > 45 {
+    let (head, payload) = body.split_once("\r\n\r\n")?;
+    if !head.starts_with("HTTP/1.") || !head.contains(" 200") {
+        return None;
+    }
+    Some(payload.trim().to_string())
+}
+
+/// Ask the outside world for our IP *through the phone's proxy* (not through the TUN).
+fn fetch_ip_via_proxy() -> Option<String> {
+    let ip = proxy_http_get("api.ipify.org", "/")?;
+    if ip.is_empty() || ip.len() > 45 || ip.contains(char::is_whitespace) {
         None
     } else {
         Some(ip)
+    }
+}
+
+fn fetch_country_via_proxy() -> Option<String> {
+    let body = proxy_http_get("ip-api.com", "/json/?fields=country,countryCode")?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let c = v.get("country")?.as_str()?.to_string();
+    if c.is_empty() {
+        None
+    } else {
+        Some(c)
     }
 }
 
@@ -174,23 +323,51 @@ fn kill_tunnel(st: &AppState) {
     }
 }
 
+fn tunnel_alive(st: &AppState) -> bool {
+    let mut g = st.tunnel.lock().unwrap();
+    match g.as_mut() {
+        Some(c) => matches!(c.try_wait(), Ok(None)),
+        None => false,
+    }
+}
+
+fn remove_forwards() {
+    for p in [PORT, UDP_PORT] {
+        let _ = adb(&["forward", "--remove", &format!("tcp:{p}")]);
+    }
+}
+
 fn app_installed_on_phone() -> bool {
     adb(&["shell", "pm", "path", PKG])
         .map(|o| o.contains("package:"))
         .unwrap_or(false)
 }
 
+/// The link dropped by itself: forget the connection, free the blocked programs and, when the user
+/// turned the kill switch on, shut the PC's internet so the real IP never leaks.
+fn on_drop(st: &AppState) {
+    st.expected.store(false, Ordering::SeqCst);
+    winfw::unblock_apps();
+    let ks = st.settings.lock().unwrap().kill_switch;
+    if ks && winfw::killswitch_on() {
+        st.killed.store(true, Ordering::SeqCst);
+    }
+}
+
 fn status(st: &AppState) -> Status {
-    let mut connected = {
-        let mut g = st.tunnel.lock().unwrap();
-        match g.as_mut() {
-            Some(c) => matches!(c.try_wait(), Ok(None)),
-            None => false,
-        }
-    };
-    let (ds, serial) = device_state();
+    let mut connected = tunnel_alive(st);
     let mut dropped = false;
     let mut dropped_reason = String::new();
+
+    if !connected && st.expected.load(Ordering::SeqCst) {
+        // the tunnel process ended on its own while a connection was supposed to be up
+        kill_tunnel(st);
+        remove_forwards();
+        dropped = true;
+        dropped_reason = "tunnel".into();
+    }
+
+    let (ds, chosen, ready) = device_status(connected);
     if connected && ds != "ready" {
         // phone unplugged / USB debugging turned off while connected
         if st.missing.fetch_add(1, Ordering::SeqCst) >= 1 {
@@ -206,7 +383,7 @@ fn status(st: &AppState) -> Status {
             // the user pressed "stop" on the phone: close the PC side as well
             if st.proxy_missing.fetch_add(1, Ordering::SeqCst) >= 1 {
                 kill_tunnel(st);
-                let _ = adb(&["forward", "--remove", &format!("tcp:{PORT}")]);
+                remove_forwards();
                 st.proxy_missing.store(0, Ordering::SeqCst);
                 connected = false;
                 dropped = true;
@@ -216,14 +393,19 @@ fn status(st: &AppState) -> Status {
             st.proxy_missing.store(0, Ordering::SeqCst);
         }
     }
+    if dropped {
+        on_drop(st);
+    }
     let app_installed = ds == "ready" && app_installed_on_phone();
     Status {
         device_state: ds,
-        device: serial,
+        device: chosen.map(|d| d.name),
+        devices: ready,
         app_installed,
         connected,
         dropped,
         dropped_reason,
+        kill_active: st.killed.load(Ordering::SeqCst),
     }
 }
 
@@ -233,10 +415,43 @@ fn install_phone_app() -> Result<(), String> {
     adb(&["install", "-r", &path]).map(|_| ())
 }
 
-fn connect(st: &AppState) -> Result<Option<String>, String> {
-    kill_tunnel(st);
+fn spawn_tunnel(t2p: &Path, udp: bool) -> Result<Child, String> {
+    let mut c = Command::new(t2p);
+    hide(&mut c);
+    if let Some(dir) = t2p.parent() {
+        c.current_dir(dir); // wintun.dll lives next to it
+    }
+    c.args([
+        "--setup",
+        "--proxy",
+        &format!("socks5://127.0.0.1:{PORT}"),
+        "--dns",
+        "virtual",
+    ]);
+    if udp {
+        c.args(["--udpgw-server", &format!("127.0.0.1:{UDP_PORT}")]);
+    }
+    c.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("اجرای تونل ناموفق بود: {e}"))
+}
 
-    let (ds, _) = device_state();
+fn connect(st: &AppState) -> Result<ConnectInfo, String> {
+    kill_tunnel(st);
+    st.expected.store(false, Ordering::SeqCst);
+
+    let cfg = st.settings.lock().unwrap().clone();
+    if cfg.cap_mb > 0 && cfg.used_bytes >= cfg.cap_mb * 1_048_576 {
+        return Err("سقف حجم تموم شده؛ از «تنظیمات» مصرف رو صفر کن یا سقف رو بیشتر کن".into());
+    }
+    // a kill switch left over from an earlier drop would block the new tunnel as well
+    if st.killed.swap(false, Ordering::SeqCst) {
+        winfw::killswitch_off();
+    }
+
+    let (ds, _, _) = device_status(false);
     match ds.as_str() {
         "unauthorized" => return Err("روی گوشی پیام «Allow USB debugging» را تایید کنید".into()),
         "ready" => {}
@@ -248,6 +463,9 @@ fn connect(st: &AppState) -> Result<Option<String>, String> {
     }
 
     adb(&["forward", &format!("tcp:{PORT}"), &format!("tcp:{PORT}")])?;
+    if cfg.udp {
+        let _ = adb(&["forward", &format!("tcp:{UDP_PORT}"), &format!("tcp:{UDP_PORT}")]);
+    }
 
     // Launch the phone app and ask it to start the proxy service.
     let _ = adb(&[
@@ -269,36 +487,39 @@ fn connect(st: &AppState) -> Result<Option<String>, String> {
         return Err("پروکسی روی گوشی بالا نیامد. اپ را روی گوشی باز کنید و «شروع» را بزنید".into());
     }
 
-    let t2p = find_tool("tun2proxy-bin.exe")?;
-    let mut c = Command::new(&t2p);
-    hide(&mut c);
-    if let Some(dir) = t2p.parent() {
-        c.current_dir(dir); // wintun.dll lives next to it
+    // UDP needs the new phone app; an old one simply has nothing listening on the UDP port.
+    let mut udp_ok = false;
+    if cfg.udp {
+        for _ in 0..6 {
+            if udpgw_probe() {
+                udp_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
     }
-    let child = c
-        .args([
-            "--setup",
-            "--proxy",
-            &format!("socks5://127.0.0.1:{PORT}"),
-            "--dns",
-            "virtual",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("اجرای تونل ناموفق بود: {e}"))?;
-    *st.tunnel.lock().unwrap() = Some(child);
 
+    let t2p = find_tool("tun2proxy-bin.exe")?;
+    let mut child = spawn_tunnel(&t2p, udp_ok)?;
     std::thread::sleep(Duration::from_millis(2500));
-    {
-        let mut g = st.tunnel.lock().unwrap();
-        if let Some(c) = g.as_mut() {
-            if let Ok(Some(code)) = c.try_wait() {
-                *g = None;
+    if let Ok(Some(code)) = child.try_wait() {
+        if udp_ok {
+            // this tunnel build may not know --udpgw-server: go on with TCP only
+            udp_ok = false;
+            child = spawn_tunnel(&t2p, false)?;
+            std::thread::sleep(Duration::from_millis(2500));
+            if let Ok(Some(code)) = child.try_wait() {
                 return Err(format!("تونل بلافاصله بسته شد (کد {code}). برنامه را با دسترسی ادمین اجرا کنید"));
             }
+        } else {
+            return Err(format!("تونل بلافاصله بسته شد (کد {code}). برنامه را با دسترسی ادمین اجرا کنید"));
         }
+    }
+    *st.tunnel.lock().unwrap() = Some(child);
+    st.expected.store(true, Ordering::SeqCst);
+
+    if !cfg.blocked_apps.is_empty() {
+        winfw::block_apps(&cfg.blocked_apps);
     }
 
     let mut ip = None;
@@ -309,7 +530,12 @@ fn connect(st: &AppState) -> Result<Option<String>, String> {
         }
         std::thread::sleep(Duration::from_millis(700));
     }
-    Ok(ip)
+    let country = if ip.is_some() { fetch_country_via_proxy() } else { None };
+    Ok(ConnectInfo {
+        ip,
+        country,
+        udp: if cfg.udp { Some(udp_ok) } else { None },
+    })
 }
 
 /// Tell the phone app to stop sharing (so "disconnect" on the PC also switches the phone off).
@@ -321,10 +547,17 @@ fn stop_phone() {
     ]);
 }
 
+/// The user (or a limit) ends the connection on purpose: nothing may stay blocked afterwards,
+/// not even by the kill switch.
 fn full_disconnect(st: &AppState) {
+    st.expected.store(false, Ordering::SeqCst);
     kill_tunnel(st);
     stop_phone();
-    let _ = adb(&["forward", "--remove", &format!("tcp:{PORT}")]);
+    remove_forwards();
+    winfw::unblock_apps();
+    if st.killed.swap(false, Ordering::SeqCst) {
+        winfw::killswitch_off();
+    }
 }
 
 /// Is the app running with administrator rights? (`fltmc` only works for admins.)
@@ -363,12 +596,13 @@ fn restart_as_admin(st: &AppState) -> Result<(), String> {
     Err("اجازه ادمین داده نشد. دوباره امتحان کن و توی پنجره ویندوز روی «Yes» بزن".into())
 }
 
-/// A previous run that crashed may have left a tunnel process behind.
+/// A previous run that crashed may have left a tunnel process (and blocked-program rules) behind.
 fn cleanup_stale() {
     let mut c = Command::new("taskkill");
     c.args(["/F", "/IM", "tun2proxy-bin.exe"]);
     hide(&mut c);
     let _ = c.output();
+    winfw::unblock_apps();
 }
 
 /// Download the new installer to %TEMP%, launch it and quit so it can replace the files.
@@ -456,8 +690,239 @@ fn check_update(weak: Weak<MainWindow>, sh: Arc<Shared>) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------------------------
+
+struct DiagRow {
+    /// 0 = fine, 1 = needs attention, 2 = broken
+    state: i32,
+    title: String,
+    hint: String,
+}
+
+fn row(state: i32, title: impl Into<String>, hint: impl Into<String>) -> DiagRow {
+    DiagRow { state, title: title.into(), hint: hint.into() }
+}
+
+fn run_diagnostics(sh: &Shared) -> Vec<DiagRow> {
+    let mut rows: Vec<DiagRow> = Vec::new();
+    let connected = tunnel_alive(&sh.st);
+    let cfg = sh.st.settings.lock().unwrap().clone();
+
+    if sh.admin {
+        rows.push(row(0, "دسترسی ادمین داریم", ""));
+    } else {
+        rows.push(row(2, "دسترسی ادمین نداریم", "برنامه رو با دکمه «اجرا با دسترسی ادمین» دوباره باز کن"));
+    }
+
+    let missing: Vec<&str> = ["adb.exe", "tun2proxy-bin.exe", "wintun.dll", "sharenet.apk"]
+        .into_iter()
+        .filter(|n| find_tool(n).is_err())
+        .collect();
+    if missing.is_empty() {
+        rows.push(row(0, "فایل‌های برنامه سالمن", ""));
+    } else {
+        rows.push(row(
+            2,
+            "فایل‌های برنامه ناقصه",
+            format!("{} کنار برنامه نیست. ShareNet رو دوباره نصب کن", missing.join("، ")),
+        ));
+    }
+
+    let (ds, chosen, ready) = device_status(connected);
+    match ds.as_str() {
+        "ready" => {
+            let name = chosen.map(|d| d.name).unwrap_or_default();
+            let extra = if ready.len() > 1 { format!(" (از بین {} گوشی)", ready.len()) } else { String::new() };
+            rows.push(row(0, format!("گوشی پیدا شد: {name}{extra}"), ""));
+        }
+        "unauthorized" => rows.push(row(
+            2,
+            "گوشی اجازه USB debugging نداده",
+            "صفحه گوشی رو روشن کن و توی پیام Allow USB debugging روی Allow بزن",
+        )),
+        _ => rows.push(row(
+            2,
+            "گوشی پیدا نشد",
+            "USB debugging رو روشن کن، کابل داده بزن و حالت USB رو روی File Transfer بذار",
+        )),
+    }
+
+    if ds == "ready" {
+        if app_installed_on_phone() {
+            rows.push(row(0, "اپ ShareNet روی گوشی نصبه", ""));
+        } else {
+            rows.push(row(
+                2,
+                "اپ ShareNet روی گوشی نصب نیست",
+                "دکمه «آپدیت اپ گوشی» پایین همین صفحه رو بزن",
+            ));
+        }
+        let ping_ok = match adb(&["shell", "ping", "-c", "1", "-W", "3", "1.1.1.1"]) {
+            Ok(o) => o.contains("bytes from"),
+            Err(_) => false,
+        };
+        if ping_ok {
+            rows.push(row(0, "گوشی به اینترنت وصله", ""));
+        } else {
+            rows.push(row(
+                1,
+                "از گوشی به اینترنت نرسیدیم",
+                "اینترنت یا VPN گوشی رو چک کن (بعضی VPNها ping رو نمی‌دن، پس این همیشه مشکل نیست)",
+            ));
+        }
+    }
+
+    if connected {
+        if socks_probe() {
+            rows.push(row(0, "پروکسی روی گوشی جواب می‌ده", ""));
+        } else {
+            rows.push(row(2, "پروکسی روی گوشی جواب نمی‌ده", "اشتراک روی گوشی خاموش شده؛ یه بار قطع و دوباره وصل کن"));
+        }
+        if cfg.udp {
+            if udpgw_probe() {
+                rows.push(row(0, "UDP فعاله", ""));
+            } else {
+                rows.push(row(
+                    1,
+                    "UDP جواب نمی‌ده",
+                    "اپ گوشی قدیمیه؛ «آپدیت اپ گوشی» رو بزن (باید وصل نباشی) و دوباره وصل شو",
+                ));
+            }
+        } else {
+            rows.push(row(1, "UDP توی تنظیمات خاموشه", "بازی آنلاین و تماس تصویری ممکنه کار نکنه"));
+        }
+        match fetch_ip_via_proxy() {
+            Some(ip) => rows.push(row(0, format!("اینترنت از مسیر گوشی کار می‌کنه ({ip})"), "")),
+            None => rows.push(row(
+                2,
+                "از مسیر گوشی به اینترنت نرسیدیم",
+                "اینترنت یا VPN گوشی رو چک کن، بعد قطع و وصل کن",
+            )),
+        }
+    } else {
+        rows.push(row(0, "الان وصل نیستی", "تست پروکسی، UDP و آیپی فقط موقع اتصال انجام می‌شه"));
+    }
+
+    if sh.st.killed.load(Ordering::SeqCst) {
+        rows.push(row(
+            1,
+            "کیل سویچ اینترنت PC رو بسته",
+            "دکمه «اینترنت عادی» بالای برنامه رو بزن یا دوباره وصل شو",
+        ));
+    }
+    rows
+}
+
+fn report_text(rows: &[DiagRow]) -> String {
+    let mut t = format!("\u{FEFF}ShareNet {} - گزارش تشخیص مشکل\r\n\r\n", env!("CARGO_PKG_VERSION"));
+    for r in rows {
+        let tag = match r.state {
+            0 => "[OK]  ",
+            1 => "[!]   ",
+            _ => "[FAIL]",
+        };
+        t.push_str(&format!("{tag} {}\r\n", r.title));
+        if !r.hint.is_empty() {
+            t.push_str(&format!("       {}\r\n", r.hint));
+        }
+    }
+    t
+}
+
+fn start_diag(weak: Weak<MainWindow>, sh: Arc<Shared>) {
+    if sh.diag_busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = weak.upgrade_in_event_loop(|ui| {
+        ui.set_diag_busy(true);
+        ui.set_diag_note("دارم چک می‌کنم…".into());
+    });
+    std::thread::spawn(move || {
+        let rows = run_diagnostics(&sh);
+        let bad = rows.iter().filter(|r| r.state == 2).count();
+        let warn = rows.iter().filter(|r| r.state == 1).count();
+        let note = if bad == 0 && warn == 0 {
+            "همه‌چی درسته".to_string()
+        } else if bad == 0 {
+            format!("{warn} مورد نیاز به توجه داره")
+        } else {
+            format!("{bad} مورد مشکل داره")
+        };
+        // must match DiagRow's height in app.slint (48 or 96, plus 8 spacing)
+        let height: f32 = rows.iter().map(|r| if r.hint.is_empty() { 56.0 } else { 104.0 }).sum();
+        *sh.last_report.lock().unwrap() = report_text(&rows);
+        let data: Vec<(i32, String, String)> = rows.into_iter().map(|r| (r.state, r.title, r.hint)).collect();
+        sh.diag_busy.store(false, Ordering::SeqCst);
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            let items: Vec<DiagItem> = data
+                .into_iter()
+                .map(|(state, title, hint)| DiagItem { state, title: title.into(), hint: hint.into() })
+                .collect();
+            ui.set_diag_items(ModelRc::new(VecModel::from(items)));
+            ui.set_diag_height(height);
+            ui.set_diag_note(note.into());
+            ui.set_diag_busy(false);
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
 // UI side
 // ---------------------------------------------------------------------------------------------
+
+fn fmt_bytes(n: u64) -> String {
+    let f = n as f64;
+    if f < 1024.0 {
+        format!("{n} B")
+    } else if f < 1_048_576.0 {
+        format!("{:.0} KB", f / 1024.0)
+    } else if f < 1_073_741_824.0 {
+        format!("{:.1} MB", f / 1_048_576.0)
+    } else {
+        format!("{:.2} GB", f / 1_073_741_824.0)
+    }
+}
+
+fn fmt_rate(bytes_per_sec: f64) -> String {
+    format!("{}/s", fmt_bytes(bytes_per_sec as u64))
+}
+
+fn usage_label(s: &Settings) -> String {
+    if s.cap_mb > 0 {
+        format!("مصرف: {} از {}", fmt_bytes(s.used_bytes), settings::cap_label(s.cap_mb))
+    } else {
+        format!("مصرف: {}", fmt_bytes(s.used_bytes))
+    }
+}
+
+fn file_name(p: &str) -> String {
+    Path::new(p)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| p.to_string())
+}
+
+fn sync_settings_ui(ui: &MainWindow, s: &Settings) {
+    ui.set_kill_switch(s.kill_switch);
+    ui.set_udp_on(s.udp);
+    ui.set_cap_text(settings::cap_label(s.cap_mb).into());
+    ui.set_usage_text(usage_label(s).into());
+    let items: Vec<AppItem> = s
+        .blocked_apps
+        .iter()
+        .map(|p| AppItem { name: file_name(p).into(), path: p.clone().into() })
+        .collect();
+    ui.set_blocked_apps(ModelRc::new(VecModel::from(items)));
+}
+
+/// Change a setting, save it to disk and hand back a copy.
+fn update_settings(sh: &Shared, f: impl FnOnce(&mut Settings)) -> Settings {
+    let mut g = sh.st.settings.lock().unwrap();
+    f(&mut g);
+    settings::save(&g);
+    g.clone()
+}
 
 fn render(ui: &MainWindow) {
     let c = ui.get_connected();
@@ -474,6 +939,7 @@ fn render(ui: &MainWindow) {
     }
     if !c {
         ui.set_ip_visible(false);
+        ui.set_ip_country("".into());
     }
 }
 
@@ -536,23 +1002,40 @@ fn show_gate(ui: &MainWindow, kind: &str) {
     ui.set_view(1);
 }
 
-fn apply_status(ui: &MainWindow, s: Status) {
+fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
+    *sh.devs.lock().unwrap() = s.devices.clone();
     ui.set_connected(s.connected);
     ui.set_dev_ok(s.device_state == "ready");
+    ui.set_kill_active(s.kill_active);
+
+    let sel = SELECTED.lock().unwrap().clone();
+    let chips: Vec<DeviceItem> = s
+        .devices
+        .iter()
+        .map(|d| DeviceItem { name: d.name.clone().into(), selected: Some(&d.serial) == sel.as_ref() })
+        .collect();
+    ui.set_devices(ModelRc::new(VecModel::from(chips)));
+
     if s.dropped {
-        show_msg(
-            ui,
-            if s.dropped_reason == "phone_stopped" {
-                "اشتراک از طرف گوشی خاموش شد، پس اتصال هم بسته شد"
-            } else {
-                "گوشی از کامپیوتر جدا شد و اتصال بسته شد"
-            },
-            true,
-        );
+        let mut msg = match s.dropped_reason.as_str() {
+            "phone_stopped" => "اشتراک از طرف گوشی خاموش شد، پس اتصال هم بسته شد",
+            "tunnel" => "تونل ناگهانی بسته شد و اتصال قطع شد",
+            _ => "گوشی از کامپیوتر جدا شد و اتصال بسته شد",
+        }
+        .to_string();
+        if s.kill_active {
+            msg.push_str(" — کیل سویچ اینترنت PC رو بست");
+        }
+        show_msg(ui, &msg, true);
     }
+
+    // the diagnostics / settings screens must not be pulled away by the background check
+    let on_main = ui.get_view() < 2;
     if s.connected || (s.device_state == "ready" && s.app_installed) {
-        ui.set_view(0);
-        ui.set_gate_kind("".into());
+        if on_main {
+            ui.set_view(0);
+            ui.set_gate_kind("".into());
+        }
         ui.set_phone_text(
             match &s.device {
                 Some(d) => format!("وصله: {d}"),
@@ -560,20 +1043,21 @@ fn apply_status(ui: &MainWindow, s: Status) {
             }
             .into(),
         );
-    } else if s.device_state == "unauthorized" {
-        show_gate(ui, "unauthorized");
-    } else if s.device_state == "ready" {
-        show_gate(ui, "no_app");
-    } else {
-        show_gate(ui, "no_device");
+    } else if on_main {
+        if s.device_state == "unauthorized" {
+            show_gate(ui, "unauthorized");
+        } else if s.device_state == "ready" {
+            show_gate(ui, "no_app");
+        } else {
+            show_gate(ui, "no_device");
+        }
     }
     render(ui);
 }
 
 /// Where the chosen theme ("dark" / "light") is remembered.
 fn theme_file() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(base).join("ShareNet").join("theme.txt"))
+    Some(settings::data_dir()?.join("theme.txt"))
 }
 
 /// Windows "apps use dark mode" setting.
@@ -605,22 +1089,197 @@ fn initial_dark() -> bool {
     system_dark()
 }
 
+/// Windows file picker (through PowerShell, so no extra dependency). Returns the chosen .exe paths.
+fn pick_programs() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+            Add-Type -AssemblyName System.Windows.Forms; \
+            $o = New-Object System.Windows.Forms.Form; $o.TopMost = $true; \
+            $d = New-Object System.Windows.Forms.OpenFileDialog; \
+            $d.Filter = 'Programs (*.exe)|*.exe'; $d.Multiselect = $true; \
+            if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames }";
+        let mut c = Command::new("powershell");
+        hide(&mut c);
+        c.args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .stdin(Stdio::null());
+        return match c.output() {
+            Ok(o) => String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+/// Re-read the public IP (and country) through the phone and show it.
+fn refresh_ip(weak: Weak<MainWindow>) {
+    let ip = fetch_ip_via_proxy();
+    let country = if ip.is_some() { fetch_country_via_proxy() } else { None };
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        if !ui.get_connected() {
+            return;
+        }
+        if let Some(ip) = ip {
+            ui.set_ip_text(ip.into());
+            ui.set_ip_country(country.unwrap_or_default().into());
+            ui.set_ip_visible(true);
+        }
+    });
+}
+
+/// Once a second while connected: phone counters -> speeds, data cap, IP refresh.
+fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
+    std::thread::spawn(move || {
+        let mut last: Option<(Instant, u64, u64)> = None;
+        let mut last_ip = Instant::now();
+        let mut last_save = Instant::now();
+        let mut dirty = false;
+        let mut warned = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if !tunnel_alive(&sh.st) {
+                if last.is_some() {
+                    // the connection ended: write the usage down and start fresh next time
+                    last = None;
+                    warned = false;
+                }
+                if dirty {
+                    let snap = sh.st.settings.lock().unwrap().clone();
+                    settings::save(&snap);
+                    dirty = false;
+                }
+                continue;
+            }
+            if sh.busy.load(Ordering::SeqCst) {
+                continue;
+            }
+            let Some(p) = fetch_stats() else { continue };
+            let now = Instant::now();
+            let (du, dd, up_rate, down_rate) = match last {
+                Some((t, u, d)) if p.up >= u && p.down >= d => {
+                    let dt = now.duration_since(t).as_secs_f64().max(0.2);
+                    (p.up - u, p.down - d, (p.up - u) as f64 / dt, (p.down - d) as f64 / dt)
+                }
+                // first sample of this connection (or the phone counters restarted)
+                _ => (p.up, p.down, 0.0, 0.0),
+            };
+            last = Some((now, p.up, p.down));
+
+            let snap = {
+                let mut g = sh.st.settings.lock().unwrap();
+                if du + dd > 0 {
+                    g.used_bytes = g.used_bytes.saturating_add(du + dd);
+                    dirty = true;
+                }
+                g.clone()
+            };
+            if dirty && last_save.elapsed() >= Duration::from_secs(5) {
+                settings::save(&snap);
+                dirty = false;
+                last_save = now;
+            }
+
+            let cap = snap.cap_mb * 1_048_576;
+            let over = cap > 0 && snap.used_bytes >= cap;
+            let near = cap > 0 && !over && snap.used_bytes * 10 >= cap * 8;
+            if !near && !over {
+                warned = false;
+            }
+            let warn_now = near && !warned;
+            if warn_now {
+                warned = true;
+            }
+
+            if over {
+                // the cap is reached: end the connection like a normal disconnect
+                sh.busy.store(true, Ordering::SeqCst);
+                full_disconnect(&sh.st);
+                settings::save(&snap);
+                dirty = false;
+                last = None;
+                warned = false;
+                let sh2 = sh.clone();
+                let text = format!("به سقف حجم رسیدی ({}) و اتصال قطع شد", settings::cap_label(snap.cap_mb));
+                let usage = usage_label(&snap);
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_connected(false);
+                    set_busy(&sh2, &ui, false, "");
+                    ui.set_usage_text(usage.into());
+                    show_msg(&ui, &text, true);
+                    render(&ui);
+                });
+                continue;
+            }
+
+            let down_t = fmt_rate(down_rate);
+            let up_t = fmt_rate(up_rate);
+            let used_t = fmt_bytes(p.up + p.down);
+            let usage_t = usage_label(&snap);
+            let warn_text = if warn_now {
+                Some(format!("۸۰٪ از سقف حجمت مصرف شد ({})", usage_t))
+            } else {
+                None
+            };
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if !ui.get_connected() {
+                    return;
+                }
+                ui.set_down_text(down_t.into());
+                ui.set_up_text(up_t.into());
+                ui.set_used_text(used_t.into());
+                ui.set_usage_text(usage_t.into());
+                if let Some(t) = warn_text {
+                    show_msg(&ui, &t, true);
+                }
+            });
+
+            if last_ip.elapsed() >= Duration::from_secs(30) && !sh.ip_busy.swap(true, Ordering::SeqCst) {
+                last_ip = now;
+                let weak2 = weak.clone();
+                let sh2 = sh.clone();
+                std::thread::spawn(move || {
+                    refresh_ip(weak2);
+                    sh2.ip_busy.store(false, Ordering::SeqCst);
+                });
+            }
+        }
+    });
+}
+
 fn main() {
     cleanup_stale();
+
+    let admin = is_admin();
+    let cfg = settings::load();
+    let killed_at_start = admin && winfw::killswitch_active();
 
     let sh = Arc::new(Shared {
         st: AppState {
             tunnel: Mutex::new(None),
             missing: AtomicU32::new(0),
             proxy_missing: AtomicU32::new(0),
+            expected: AtomicBool::new(false),
+            killed: AtomicBool::new(killed_at_start),
+            settings: Mutex::new(cfg.clone()),
         },
         busy: AtomicBool::new(false),
-        admin: is_admin(),
+        admin,
         update_url: Mutex::new(None),
+        devs: Mutex::new(Vec::new()),
+        ip_busy: AtomicBool::new(false),
+        diag_busy: AtomicBool::new(false),
+        last_report: Mutex::new(String::new()),
     });
 
     let ui = MainWindow::new().expect("could not create the window");
     ui.set_dark(initial_dark());
+    ui.set_kill_active(killed_at_start);
+    sync_settings_ui(&ui, &cfg);
     ui.on_theme_toggled({
         let weak = ui.as_weak();
         move || {
@@ -637,6 +1296,47 @@ fn main() {
         }
     });
     render(&ui);
+
+    // ---- tray icon (the window can hide there while the connection keeps running)
+    let tray_cell = Rc::new(RefCell::new(tray::create()));
+    ui.set_tray_available(tray_cell.borrow().is_some());
+    let tray_timer = slint::Timer::default();
+    {
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        let tray_cell = tray_cell.clone();
+        tray_timer.start(slint::TimerMode::Repeated, Duration::from_millis(250), move || {
+            let mut guard = tray_cell.borrow_mut();
+            let Some(t) = guard.as_mut() else { return };
+            let Some(ui) = weak.upgrade() else { return };
+            for action in t.poll() {
+                match action {
+                    tray::TrayAction::Open => {
+                        let _ = ui.show();
+                    }
+                    tray::TrayAction::Disconnect => {
+                        if ui.get_connected() {
+                            ui.invoke_orb_clicked();
+                        }
+                    }
+                    tray::TrayAction::Quit => {
+                        let sh = sh.clone();
+                        std::thread::spawn(move || {
+                            full_disconnect(&sh.st);
+                            std::process::exit(0);
+                        });
+                    }
+                }
+            }
+            let connected = ui.get_connected();
+            let tip = if connected {
+                format!("ShareNet - وصل | ↓ {}  ↑ {}", ui.get_down_text(), ui.get_up_text())
+            } else {
+                "ShareNet - قطع".to_string()
+            };
+            t.update(connected, &tip);
+        });
+    }
 
     // ---- orb: connect / disconnect
     ui.on_orb_clicked({
@@ -656,6 +1356,7 @@ fn main() {
                     full_disconnect(&sh2.st);
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         ui.set_connected(false);
+                        ui.set_kill_active(false);
                         set_busy(&sh2, &ui, false, "");
                         render(&ui);
                     });
@@ -666,11 +1367,24 @@ fn main() {
                     let res = connect(&sh2.st);
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         match res {
-                            Ok(ip) => {
+                            Ok(info) => {
+                                let ConnectInfo { ip, country, udp } = info;
                                 ui.set_connected(true);
+                                ui.set_kill_active(false);
+                                ui.set_down_text("0 B/s".into());
+                                ui.set_up_text("0 B/s".into());
+                                ui.set_used_text("0 B".into());
                                 if let Some(ip) = ip {
                                     ui.set_ip_text(ip.into());
+                                    ui.set_ip_country(country.unwrap_or_default().into());
                                     ui.set_ip_visible(true);
+                                }
+                                if udp == Some(false) {
+                                    show_msg(
+                                        &ui,
+                                        "وصل شدی ولی UDP کار نمی‌کنه. اپ گوشی رو از «تشخیص مشکل ‹ آپدیت اپ گوشی» به‌روز کن",
+                                        true,
+                                    );
                                 }
                             }
                             Err(e) => {
@@ -698,7 +1412,7 @@ fn main() {
             std::thread::spawn(move || {
                 let s = status(&sh.st);
                 let _ = weak.upgrade_in_event_loop(move |ui| {
-                    apply_status(&ui, s);
+                    apply_status(&ui, &sh, s);
                     ui.set_recheck_text("یه بار دیگه چک کن".into());
                 });
             });
@@ -775,6 +1489,242 @@ fn main() {
         }
     });
 
+    // ---- choose another phone
+    ui.on_device_selected({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |i| {
+            let ui = weak.unwrap();
+            if ui.get_connected() || sh.busy.load(Ordering::SeqCst) {
+                return;
+            }
+            let devs = sh.devs.lock().unwrap().clone();
+            let Some(d) = devs.get(i as usize) else { return };
+            *SELECTED.lock().unwrap() = Some(d.serial.clone());
+            let weak = weak.clone();
+            let sh = sh.clone();
+            std::thread::spawn(move || {
+                let s = status(&sh.st);
+                let _ = weak.upgrade_in_event_loop(move |ui| apply_status(&ui, &sh, s));
+            });
+        }
+    });
+
+    // ---- current IP: tap the pill to refresh
+    ui.on_ip_refresh({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            if sh.ip_busy.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let weak = weak.clone();
+            let sh = sh.clone();
+            std::thread::spawn(move || {
+                refresh_ip(weak);
+                sh.ip_busy.store(false, Ordering::SeqCst);
+            });
+        }
+    });
+
+    // ---- diagnostics
+    ui.on_open_diag({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || start_diag(weak.clone(), sh.clone())
+    });
+    ui.on_diag_run({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || start_diag(weak.clone(), sh.clone())
+    });
+    ui.on_diag_save({
+        let sh = sh.clone();
+        move || {
+            let txt = sh.last_report.lock().unwrap().clone();
+            if txt.is_empty() {
+                return;
+            }
+            let path = std::env::temp_dir().join("ShareNet-report.txt");
+            if std::fs::write(&path, txt).is_ok() {
+                #[cfg(windows)]
+                {
+                    let _ = Command::new("notepad").arg(&path).spawn();
+                }
+            }
+        }
+    });
+    ui.on_diag_install({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            let ui = weak.unwrap();
+            if sh.busy.load(Ordering::SeqCst) {
+                return;
+            }
+            if ui.get_connected() {
+                ui.set_diag_note("اول اتصال رو قطع کن، بعد اپ گوشی رو آپدیت کن".into());
+                return;
+            }
+            set_busy(&sh, &ui, true, "");
+            ui.set_diag_note("دارم اپ رو روی گوشی نصب می‌کنم…".into());
+            let weak = weak.clone();
+            let sh = sh.clone();
+            std::thread::spawn(move || {
+                let res = install_phone_app();
+                let weak2 = weak.clone();
+                let sh2 = sh.clone();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    set_busy(&sh2, &ui, false, "");
+                    match res {
+                        Ok(()) => ui.set_diag_note("اپ گوشی نصب و به‌روز شد؛ دوباره چک می‌کنم…".into()),
+                        Err(e) => ui.set_diag_note(e.into()),
+                    }
+                });
+                start_diag(weak2, sh2);
+            });
+        }
+    });
+
+    // ---- back from diagnostics / settings
+    ui.on_back_clicked({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            if !sh.admin {
+                return;
+            }
+            let weak = weak.clone();
+            let sh = sh.clone();
+            std::thread::spawn(move || {
+                let s = status(&sh.st);
+                let _ = weak.upgrade_in_event_loop(move |ui| apply_status(&ui, &sh, s));
+            });
+        }
+    });
+
+    // ---- settings screen
+    ui.on_open_settings({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            let ui = weak.unwrap();
+            let snap = sh.st.settings.lock().unwrap().clone();
+            sync_settings_ui(&ui, &snap);
+        }
+    });
+    ui.on_kill_toggled({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |v| {
+            let snap = update_settings(&sh, |s| s.kill_switch = v);
+            sync_settings_ui(&weak.unwrap(), &snap);
+        }
+    });
+    ui.on_udp_toggled({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |v| {
+            let snap = update_settings(&sh, |s| s.udp = v);
+            sync_settings_ui(&weak.unwrap(), &snap);
+        }
+    });
+    ui.on_cap_prev({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            let cur = sh.st.settings.lock().unwrap().cap_mb;
+            let idx = settings::cap_index(cur);
+            let next = settings::CAPS_MB[idx.saturating_sub(1)];
+            let snap = update_settings(&sh, |s| s.cap_mb = next);
+            sync_settings_ui(&weak.unwrap(), &snap);
+        }
+    });
+    ui.on_cap_next({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            let cur = sh.st.settings.lock().unwrap().cap_mb;
+            let idx = settings::cap_index(cur);
+            let next = settings::CAPS_MB[(idx + 1).min(settings::CAPS_MB.len() - 1)];
+            let snap = update_settings(&sh, |s| s.cap_mb = next);
+            sync_settings_ui(&weak.unwrap(), &snap);
+        }
+    });
+    ui.on_usage_reset({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            let snap = update_settings(&sh, |s| s.used_bytes = 0);
+            sync_settings_ui(&weak.unwrap(), &snap);
+        }
+    });
+    ui.on_app_add({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            let ui = weak.unwrap();
+            ui.set_apps_busy(true);
+            let weak = weak.clone();
+            let sh = sh.clone();
+            std::thread::spawn(move || {
+                let picked = pick_programs();
+                let snap = update_settings(&sh, |s| {
+                    for p in picked {
+                        if !s.blocked_apps.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                            s.blocked_apps.push(p);
+                        }
+                    }
+                });
+                if tunnel_alive(&sh.st) {
+                    winfw::block_apps(&snap.blocked_apps);
+                }
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_apps_busy(false);
+                    sync_settings_ui(&ui, &snap);
+                });
+            });
+        }
+    });
+    ui.on_app_remove({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |i| {
+            let snap = update_settings(&sh, |s| {
+                let i = i as usize;
+                if i < s.blocked_apps.len() {
+                    s.blocked_apps.remove(i);
+                }
+            });
+            sync_settings_ui(&weak.unwrap(), &snap);
+            if tunnel_alive(&sh.st) {
+                let sh = sh.clone();
+                std::thread::spawn(move || {
+                    winfw::block_apps(&snap.blocked_apps);
+                    let _ = &sh;
+                });
+            }
+        }
+    });
+
+    // ---- give the internet back after the kill switch closed it
+    ui.on_kill_release({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            let weak = weak.clone();
+            let sh = sh.clone();
+            std::thread::spawn(move || {
+                winfw::killswitch_off();
+                sh.st.killed.store(false, Ordering::SeqCst);
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_kill_active(false);
+                    show_msg(&ui, "اینترنت PC به حالت عادی برگشت", true);
+                });
+            });
+        }
+    });
+
     // ---- closing the window always asks first
     ui.window().on_close_requested({
         let weak = ui.as_weak();
@@ -799,6 +1749,15 @@ fn main() {
         move || {
             if let Some(ui) = weak.upgrade() {
                 ui.set_modal_visible(false);
+            }
+        }
+    });
+    ui.on_modal_tray({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_modal_visible(false);
+                let _ = ui.hide();
             }
         }
     });
@@ -829,7 +1788,7 @@ fn main() {
                 let sh3 = sh2.clone();
                 let sent = weak.upgrade_in_event_loop(move |ui| {
                     if !sh3.busy.load(Ordering::SeqCst) {
-                        apply_status(&ui, s);
+                        apply_status(&ui, &sh3, s);
                     }
                 });
                 if sent.is_err() {
@@ -838,9 +1797,12 @@ fn main() {
             }
             std::thread::sleep(Duration::from_millis(2500));
         });
+        spawn_stats_thread(ui.as_weak(), sh.clone());
     }
     check_update(ui.as_weak(), sh.clone());
 
-    let _ = ui.run();
+    // the event loop keeps running while the window is hidden in the tray
+    let _ = ui.show();
+    let _ = slint::run_event_loop_until_quit();
     full_disconnect(&sh.st);
 }

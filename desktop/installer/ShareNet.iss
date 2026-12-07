@@ -60,6 +60,8 @@ Filename: "{app}\ShareNet.exe"; Description: "Launch ShareNet"; Flags: nowait po
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM tun2proxy-bin.exe"; Flags: runhidden; RunOnceId: "KillTun"
+Filename: "{sys}\netsh.exe";    Parameters: "advfirewall firewall delete rule name=""ShareNet KillSwitch"""; Flags: runhidden; RunOnceId: "DelKillSwitch"
+Filename: "{sys}\netsh.exe";    Parameters: "advfirewall firewall delete rule name=""ShareNet AppBlock"""; Flags: runhidden; RunOnceId: "DelAppBlock"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM adb.exe";            Flags: runhidden; RunOnceId: "KillAdb"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM ShareNet.exe";       Flags: runhidden; RunOnceId: "KillApp"
 

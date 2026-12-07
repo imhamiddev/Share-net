@@ -17,10 +17,12 @@ class ProxyService : Service() {
 
     companion object {
         const val PORT = 1080
+        const val UDP_PORT = 7300
         const val ACTION_STOP = "dev.imhamiddev.sharenet.STOP"
         private const val CHANNEL = "sharenet"
 
         @Volatile var server: Socks5Server? = null
+        @Volatile var udp: UdpGateway? = null
 
         fun start(c: Context) {
             val i = Intent(c, ProxyService::class.java)
@@ -59,6 +61,19 @@ class ProxyService : Service() {
             } catch (e: Exception) {
                 stopSelf()
                 return START_NOT_STICKY
+            }
+        }
+        if (udp == null) {
+            // UDP is optional: if its port is busy, TCP sharing still works.
+            val s = server
+            if (s != null) {
+                try {
+                    val u = UdpGateway(UDP_PORT, s.bytesUp, s.bytesDown, s.udpFlows)
+                    u.start()
+                    udp = u
+                } catch (e: Exception) {
+                    udp = null
+                }
             }
         }
         if (wakeLock == null) {
@@ -118,6 +133,8 @@ class ProxyService : Service() {
     }
 
     override fun onDestroy() {
+        udp?.stop()
+        udp = null
         server?.stop()
         server = null
         wakeLock?.let { if (it.isHeld) it.release() }

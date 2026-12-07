@@ -9,12 +9,13 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Minimal SOCKS5 server (CONNECT only) bound to 127.0.0.1.
+ * Minimal SOCKS5 server (CONNECT, plus a private stats command) bound to 127.0.0.1.
  * The PC reaches it through `adb forward`. Every outgoing socket is created by
  * this app, so it follows the phone's active network (including a running VPN).
  * Hostnames are resolved on the phone, so DNS also goes through the phone.
@@ -28,6 +29,10 @@ class Socks5Server(private val port: Int) {
     val totalConnections = AtomicLong(0)
     val bytesUp = AtomicLong(0)
     val bytesDown = AtomicLong(0)
+
+    /** Open UDP flows (filled in by [UdpGateway]); only reported to the PC app. */
+    val udpFlows = AtomicInteger(0)
+    private val startedAt = System.currentTimeMillis()
 
     fun start() {
         val s = ServerSocket()
@@ -56,9 +61,24 @@ class Socks5Server(private val port: Int) {
         out.flush()
     }
 
+    /**
+     * Private "stats" command used by the PC app (SOCKS5 command 0x80). Answer = a normal 10-byte
+     * reply header followed by: bytesUp(8) bytesDown(8) activeConnections(4) udpFlows(4) startedAtMs(8).
+     */
+    private fun sendStats(out: OutputStream) {
+        val b = ByteBuffer.allocate(10 + 8 + 8 + 4 + 4 + 8)
+        b.put(byteArrayOf(5, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        b.putLong(bytesUp.get())
+        b.putLong(bytesDown.get())
+        b.putInt(activeConnections.get())
+        b.putInt(udpFlows.get())
+        b.putLong(startedAt)
+        out.write(b.array())
+        out.flush()
+    }
+
     private fun handle(client: Socket) {
-        activeConnections.incrementAndGet()
-        totalConnections.incrementAndGet()
+        var counted = false
         var remote: Socket? = null
         try {
             client.tcpNoDelay = true
@@ -92,7 +112,11 @@ class Socks5Server(private val port: Int) {
             }
             val dstPort = input.readUnsignedShort()
 
+            if (cmd == 0x80) { sendStats(out); return }
             if (cmd != 1) { reply(out, 7); return }
+            counted = true
+            activeConnections.incrementAndGet()
+            totalConnections.incrementAndGet()
 
             val r = Socket()
             remote = r
@@ -121,7 +145,7 @@ class Socks5Server(private val port: Int) {
         } finally {
             try { remote?.close() } catch (_: IOException) {}
             try { client.close() } catch (_: IOException) {}
-            activeConnections.decrementAndGet()
+            if (counted) activeConnections.decrementAndGet()
         }
     }
 
