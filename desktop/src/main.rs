@@ -536,7 +536,7 @@ fn connect(st: &AppState) -> Result<ConnectInfo, String> {
     match ds.as_str() {
         "unauthorized" => return Err("روی گوشی پیام «Allow USB debugging» را تایید کنید".into()),
         "ready" => {}
-        _ => return Err("گوشی پیدا نشد. USB debugging و کابل را بررسی کنید".into()),
+        _ => return Err("گوشی پیدا نشد. اول کابل USB و بعد USB debugging رو بررسی کن".into()),
     }
 
     if !app_installed_on_phone() {
@@ -1061,9 +1061,10 @@ fn show_gate(ui: &MainWindow, kind: &str) {
             ),
             _ => (
                 "!",
-                "USB debugging روشن نیست؟",
-                "گوشی پیدا نشد. بدون اون، ShareNet کار نمی‌کنه.",
+                "گوشی وصل نیست؟",
+                "گوشی پیدا نشد. اول مطمئن شو کابل USB بین گوشی و کامپیوتر وصله، بعد USB debugging رو چک کن.",
                 vec![
+                    "کابل رو وصل کن (کابل داده، نه فقط شارژ)",
                     "توی گوشی: تنظیمات ‹ درباره گوشی ‹ «شماره بیلد» رو ۷ بار بزن",
                     "برو تو «گزینه‌های توسعه‌دهنده» و USB debugging رو روشن کن",
                     "گوشی رو با کابل داده (نه فقط شارژ) وصل کن و حالت USB رو روی File Transfer بذار",
