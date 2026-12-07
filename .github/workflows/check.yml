@@ -1,0 +1,50 @@
+name: check
+
+# Quick compile check for branches and pull requests (the full build + installer runs on main).
+on:
+  push:
+    branches-ignore: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: cargo check
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          $env:CARGO_TERM_COLOR = "never"
+          cargo check --release 2>&1 | Tee-Object -FilePath check.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $txt = (Get-Content check.log -Raw)
+            if ($txt.Length -gt 7000) { $txt = $txt.Substring($txt.Length - 7000) }
+            for ($i = 0; $i -lt $txt.Length; $i += 1800) {
+              $chunk = $txt.Substring($i, [Math]::Min(1800, $txt.Length - $i))
+              $chunk = $chunk.Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+              Write-Host "::error title=cargo-log-$([int]($i/1800))::$chunk"
+            }
+            throw "cargo check failed"
+          }
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Compile (debug)
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
