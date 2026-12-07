@@ -236,7 +236,7 @@ class MainActivity : Activity() {
         orb = OrbView(this, dark).apply {
             setOnClickListener {
                 if (ProxyService.server != null) ProxyService.stop(this@MainActivity)
-                else if (ProxyService.usbDebuggingOn(this@MainActivity)) ProxyService.start(this@MainActivity)
+                else if (ProxyService.usbDebuggingOn(this@MainActivity)) startWithCableCheck()
                 handler.postDelayed({ refresh() }, 250)
             }
         }
@@ -395,6 +395,24 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIntent(intent)
+    }
+
+    /** Sharing only works through the USB cable, so say so instead of starting with nothing plugged in. */
+    private fun startWithCableCheck() {
+        if (ProxyService.usbCableConnected(this)) {
+            ProxyService.start(this)
+            return
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("کابل وصل نیست")
+            .setMessage("گوشی با کابل USB به کامپیوتر وصل نیست. اول کابل رو وصل کن و بعد دوباره دکمه رو بزن.")
+            .setPositiveButton("باشه", null)
+            // some phones do not report the cable state; let the user go on anyway
+            .setNegativeButton("به هر حال شروع کن") { _, _ ->
+                ProxyService.start(this)
+                handler.postDelayed({ refresh() }, 250)
+            }
+            .show()
     }
 
     private fun openDeveloperSettings() {

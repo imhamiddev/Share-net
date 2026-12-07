@@ -7,9 +7,11 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.drawable.Icon
 import android.os.Build
+import android.os.BatteryManager
 import android.os.IBinder
 import android.os.PowerManager
 
@@ -27,6 +29,19 @@ class ProxyService : Service() {
         fun start(c: Context) {
             val i = Intent(c, ProxyService::class.java)
             if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i) else c.startService(i)
+        }
+
+        /**
+         * Is the phone plugged into a computer with a USB cable? Uses the system's sticky USB_STATE
+         * broadcast (data connection); only when a phone does not publish it do we fall back to
+         * "plugged into USB power".
+         */
+        fun usbCableConnected(ctx: Context): Boolean {
+            val usb = ctx.registerReceiver(null, IntentFilter("android.hardware.usb.action.USB_STATE"))
+            if (usb != null) return usb.getBooleanExtra("connected", false)
+            val bat = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val plugged = bat?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+            return (plugged and BatteryManager.BATTERY_PLUGGED_USB) != 0
         }
 
         fun usbDebuggingOn(c: Context): Boolean =
