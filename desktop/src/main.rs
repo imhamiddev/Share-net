@@ -86,6 +86,8 @@ struct Status {
 }
 
 struct ConnectInfo {
+    /// the phone app is too old for live stats / UDP (the user can update it with a button)
+    phone_outdated: bool,
     ip: Option<String>,
     country: Option<String>,
     /// None = UDP switched off in settings, Some(false) = the phone app could not do it
@@ -550,12 +552,9 @@ fn connect(st: &AppState) -> Result<ConnectInfo, String> {
         return Err("پروکسی روی گوشی بالا نیامد. اپ را روی گوشی باز کنید و «شروع» را بزنید".into());
     }
 
-    // An old phone app (from before stats / UDP existed) is brought up to date from the copy that
-    // ships with this installer, so users never have to do it by hand. If the phone refuses the
-    // install (some brands ask for "Install via USB"), we just carry on with the old app.
-    if fetch_stats().is_none() && install_phone_app().is_ok() {
-        let _ = launch_and_wait_proxy(15);
-    }
+    // An old phone app (from before stats / UDP existed) is never touched without the user's say-so:
+    // we only notice it and let the UI offer an "update" button.
+    let phone_outdated = fetch_stats().is_none();
 
     // UDP needs the new phone app; an old one simply has nothing listening on the UDP port.
     let mut udp_ok = false;
@@ -607,6 +606,7 @@ fn connect(st: &AppState) -> Result<ConnectInfo, String> {
     }
     let country = if ip.is_some() { fetch_country_via_proxy() } else { None };
     Ok(ConnectInfo {
+        phone_outdated,
         ip,
         country,
         udp: if cfg.udp { Some(udp_ok) } else { None },
@@ -1530,8 +1530,9 @@ fn main() {
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         match res {
                             Ok(info) => {
-                                let ConnectInfo { ip, country, udp } = info;
+                                let ConnectInfo { phone_outdated, ip, country, udp } = info;
                                 ui.set_connected(true);
+                                ui.set_phone_outdated(phone_outdated);
                                 ui.set_kill_active(false);
                                 ui.set_down_text("0 B/s".into());
                                 ui.set_up_text("0 B/s".into());
@@ -1541,12 +1542,8 @@ fn main() {
                                     ui.set_ip_country(country.unwrap_or_default().into());
                                     ui.set_ip_visible(true);
                                 }
-                                if udp == Some(false) {
-                                    show_msg(
-                                        &ui,
-                                        "وصل شدی ولی UDP کار نمی‌کنه (گوشی اجازه آپدیت اپ رو نداد). از «تشخیص مشکل ‹ آپدیت اپ گوشی» امتحان کن",
-                                        true,
-                                    );
+                                if udp == Some(false) && !phone_outdated {
+                                    show_msg(&ui, "وصل شدی ولی UDP کار نمی‌کنه. از «تشخیص مشکل» نگاه کن", true);
                                 }
                             }
                             Err(e) => {
@@ -1652,6 +1649,39 @@ fn main() {
     });
 
     // ---- choose another phone
+    // ---- the user asked to update the phone app (disconnects first: the install restarts the app)
+    ui.on_phone_update_clicked({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            let ui = weak.unwrap();
+            if sh.busy.load(Ordering::SeqCst) {
+                return;
+            }
+            show_msg(&ui, "", false);
+            set_busy(&sh, &ui, true, "دارم اپ گوشی رو آپدیت می‌کنم…");
+            let weak = weak.clone();
+            let sh2 = sh.clone();
+            std::thread::spawn(move || {
+                if tunnel_alive(&sh2.st) {
+                    full_disconnect(&sh2.st);
+                }
+                let res = install_phone_app();
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_connected(false);
+                    match res {
+                        Ok(()) => {
+                            ui.set_phone_outdated(false);
+                            show_msg(&ui, "اپ گوشی آپدیت شد؛ دوباره وصل شو", true);
+                        }
+                        Err(e) => show_msg(&ui, &format!("آپدیت نشد: {e}"), false),
+                    }
+                    set_busy(&sh2, &ui, false, "");
+                    render(&ui);
+                });
+            });
+        }
+    });
     ui.on_device_selected({
         let weak = ui.as_weak();
         let sh = sh.clone();
