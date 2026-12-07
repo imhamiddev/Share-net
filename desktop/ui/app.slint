@@ -483,6 +483,9 @@ export component MainWindow inherits Window {
     in-out property <bool> diag-busy: false;
     in-out property <string> diag-note: "";
     in-out property <bool> tray-available: false;
+    in-out property <int> split-mode: 0;
+    in-out property <string> split-desc: "";
+    in-out property <string> split-mode-text: "";
 
     in-out property <bool> update-visible: false;
     in-out property <string> update-text: "نسخه جدید اومده";
@@ -520,6 +523,7 @@ export component MainWindow inherits Window {
     callback app-remove(int);
     callback kill-release();
     callback device-selected(int);
+    callback split-mode-selected(int);
 
     FocusScope {
         init => { self.focus(); }
@@ -1037,8 +1041,94 @@ export component MainWindow inherits Window {
                     }
                 }
                 Rectangle {
+                    height: 74px;
+                    background: Pal.card;
+                    border-width: 1px;
+                    border-color: Pal.line;
+                    border-radius: 16px;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            Path {
+                                width: 12px;
+                                height: 16px;
+                                viewbox-width: 24;
+                                viewbox-height: 24;
+                                commands: "M16 3 L7 12 L16 21";
+                                stroke: Pal.mute;
+                                stroke-width: 3px;
+                                stroke-line-cap: round;
+                                stroke-line-join: round;
+                                fill: transparent;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 2px;
+                            Text {
+                                text: "\u{200F}" + "برنامه‌ها (Split tunneling)";
+                                font-size: 14px;
+                                font-weight: 700;
+                                color: Pal.text;
+                                horizontal-alignment: right;
+                            }
+                            Text {
+                                text: "\u{200F}" + root.split-mode-text;
+                                font-size: 11.5px;
+                                color: Pal.mute;
+                                wrap: word-wrap;
+                                horizontal-alignment: right;
+                            }
+                        }
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.view = 4; }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+                GhostButton {
+                    text: "\u{200F}" + "برگشت";
+                    clicked => {
+                        root.view = root.prev-view;
+                        root.back-clicked();
+                    }
+                }
+            }
+
+            if root.view == 4 : VerticalLayout {
+                padding-top: 6px;
+                spacing: 9px;
+                Text {
+                    text: "Split tunneling";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: Pal.text;
+                    horizontal-alignment: center;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: center;
+                    Chip { text: "مسدود"; selected: root.split-mode == 3; clicked => { root.split-mode-selected(3); } }
+                    Chip { text: "به جز این‌ها"; selected: root.split-mode == 2; clicked => { root.split-mode-selected(2); } }
+                    Chip { text: "فقط این‌ها"; selected: root.split-mode == 1; clicked => { root.split-mode-selected(1); } }
+                    Chip { text: "همه"; selected: root.split-mode == 0; clicked => { root.split-mode-selected(0); } }
+                }
+                Text {
+                    text: "\u{200F}" + root.split-desc;
+                    color: Pal.mute;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    horizontal-alignment: right;
+                }
+                Rectangle {
                     vertical-stretch: 1;
                     min-height: 120px;
+                    opacity: root.split-mode == 0 ? 0.5 : 1.0;
                     background: Pal.card;
                     border-width: 1px;
                     border-color: Pal.line;
@@ -1057,19 +1147,12 @@ export component MainWindow inherits Window {
                             }
                             Rectangle { horizontal-stretch: 1; }
                             Text {
-                                text: "\u{200F}" + "برنامه‌های بی‌اینترنت";
+                                text: "\u{200F}" + "برنامه‌ها";
                                 color: Pal.text;
                                 font-size: 14px;
                                 font-weight: 700;
                                 vertical-alignment: center;
                             }
-                        }
-                        Text {
-                            text: "\u{200F}" + "تا وقتی ShareNet وصله، این برنامه‌ها اینترنت ندارن تا حجم گوشی رو نخورن";
-                            color: Pal.dim;
-                            font-size: 11px;
-                            wrap: word-wrap;
-                            horizontal-alignment: right;
                         }
                         Flickable {
                             vertical-stretch: 1;
@@ -1121,10 +1204,7 @@ export component MainWindow inherits Window {
                 }
                 GhostButton {
                     text: "\u{200F}" + "برگشت";
-                    clicked => {
-                        root.view = root.prev-view;
-                        root.back-clicked();
-                    }
+                    clicked => { root.view = 3; }
                 }
             }
         }
