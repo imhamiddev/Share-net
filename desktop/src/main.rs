@@ -438,6 +438,23 @@ fn spawn_tunnel(t2p: &Path, udp: bool) -> Result<Child, String> {
         .map_err(|e| format!("اجرای تونل ناموفق بود: {e}"))
 }
 
+/// Start the phone app (it starts the proxy service) and wait until the proxy answers.
+fn launch_and_wait_proxy(secs: u64) -> bool {
+    let _ = adb(&[
+        "shell", "am", "start", "-n",
+        &format!("{PKG}/.MainActivity"),
+        "--ez", "autostart", "true",
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < deadline {
+        if socks_probe() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    false
+}
+
 fn connect(st: &AppState) -> Result<ConnectInfo, String> {
     kill_tunnel(st);
     st.expected.store(false, Ordering::SeqCst);
@@ -467,24 +484,15 @@ fn connect(st: &AppState) -> Result<ConnectInfo, String> {
         let _ = adb(&["forward", &format!("tcp:{UDP_PORT}"), &format!("tcp:{UDP_PORT}")]);
     }
 
-    // Launch the phone app and ask it to start the proxy service.
-    let _ = adb(&[
-        "shell", "am", "start", "-n",
-        &format!("{PKG}/.MainActivity"),
-        "--ez", "autostart", "true",
-    ]);
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut up = false;
-    while Instant::now() < deadline {
-        if socks_probe() {
-            up = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    if !up {
+    if !launch_and_wait_proxy(15) {
         return Err("پروکسی روی گوشی بالا نیامد. اپ را روی گوشی باز کنید و «شروع» را بزنید".into());
+    }
+
+    // An old phone app (from before stats / UDP existed) is brought up to date from the copy that
+    // ships with this installer, so users never have to do it by hand. If the phone refuses the
+    // install (some brands ask for "Install via USB"), we just carry on with the old app.
+    if fetch_stats().is_none() && install_phone_app().is_ok() {
+        let _ = launch_and_wait_proxy(15);
     }
 
     // UDP needs the new phone app; an old one simply has nothing listening on the UDP port.
@@ -1382,7 +1390,7 @@ fn main() {
                                 if udp == Some(false) {
                                     show_msg(
                                         &ui,
-                                        "وصل شدی ولی UDP کار نمی‌کنه. اپ گوشی رو از «تشخیص مشکل ‹ آپدیت اپ گوشی» به‌روز کن",
+                                        "وصل شدی ولی UDP کار نمی‌کنه (گوشی اجازه آپدیت اپ رو نداد). از «تشخیص مشکل ‹ آپدیت اپ گوشی» امتحان کن",
                                         true,
                                     );
                                 }
