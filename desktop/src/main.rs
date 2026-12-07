@@ -65,6 +65,9 @@ struct Shared {
     ip_busy: AtomicBool,
     diag_busy: AtomicBool,
     last_report: Mutex<String>,
+    /// every program offered by the picker (name, path), and the part currently shown
+    pick_all: Mutex<Vec<(String, String)>>,
+    pick_shown: Mutex<Vec<(String, String)>>,
 }
 
 #[derive(Default)]
@@ -1192,6 +1195,86 @@ fn pick_programs() -> Vec<String> {
     Vec::new()
 }
 
+/// Programs worth offering in the picker: what is running now plus what the Start menu knows about.
+fn list_programs() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+            $p = @(); \
+            $p += Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path } | ForEach-Object { $_.Path }; \
+            $sh = New-Object -ComObject WScript.Shell; \
+            $dirs = @(\"$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\", \"$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\"); \
+            foreach ($d in $dirs) { Get-ChildItem $d -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object { try { $t = $sh.CreateShortcut($_.FullName).TargetPath; if ($t) { $p += $t } } catch {} } }; \
+            $p | Where-Object { $_ -like '*.exe' } | Sort-Object -Unique";
+        let mut c = Command::new("powershell");
+        hide(&mut c);
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .stdin(Stdio::null());
+        return match c.output() {
+            Ok(o) => String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+/// (display name, path) pairs for the picker: no system folders, no ShareNet's own tools, no uninstallers.
+fn picker_entries(paths: Vec<String>, keep: &[String]) -> Vec<(String, String)> {
+    let skip_names = ["adb.exe", "tun2proxy-bin.exe", "sing-box.exe", "sharenet.exe"];
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    for p in paths.into_iter().chain(keep.iter().cloned()) {
+        let low = p.to_lowercase();
+        let fname = file_name(&p);
+        let fl = fname.to_lowercase();
+        let already_chosen = keep.iter().any(|k| k.eq_ignore_ascii_case(&p));
+        if !already_chosen
+            && (low.starts_with("c:\\windows\\")
+                || fl.contains("unins")
+                || skip_names.contains(&fl.as_str()))
+        {
+            continue;
+        }
+        if !seen.insert(low) {
+            continue;
+        }
+        let name = fname.trim_end_matches(".exe").trim_end_matches(".EXE").to_string();
+        out.push((name, p));
+    }
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out
+}
+
+/// Show the picker list, filtered by the search box, with the chosen programs ticked.
+fn rebuild_pick(ui: &MainWindow, sh: &Shared) {
+    let q = ui.get_pick_query().to_string().to_lowercase();
+    let chosen = sh.st.settings.lock().unwrap().blocked_apps.clone();
+    let shown: Vec<(String, String)> = sh
+        .pick_all
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(n, p)| q.is_empty() || n.to_lowercase().contains(&q) || p.to_lowercase().contains(&q))
+        .cloned()
+        .collect();
+    let items: Vec<PickItem> = shown
+        .iter()
+        .map(|(n, p)| PickItem {
+            name: n.clone().into(),
+            path: p.clone().into(),
+            selected: chosen.iter().any(|c| c.eq_ignore_ascii_case(p)),
+        })
+        .collect();
+    ui.set_pick_note(format!("{} برنامه", items.len()).into());
+    ui.set_pick_items(ModelRc::new(VecModel::from(items)));
+    *sh.pick_shown.lock().unwrap() = shown;
+}
+
 /// Re-read the public IP (and country) through the phone and show it.
 fn refresh_ip(weak: Weak<MainWindow>) {
     let ip = fetch_ip_via_proxy();
@@ -1351,6 +1434,8 @@ fn main() {
         ip_busy: AtomicBool::new(false),
         diag_busy: AtomicBool::new(false),
         last_report: Mutex::new(String::new()),
+        pick_all: Mutex::new(Vec::new()),
+        pick_shown: Mutex::new(Vec::new()),
     });
 
     let ui = MainWindow::new().expect("could not create the window");
@@ -1779,6 +1864,56 @@ fn main() {
                     sync_settings_ui(&ui, &snap);
                 });
             });
+        }
+    });
+    ui.on_pick_open({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            let ui = weak.unwrap();
+            ui.set_pick_query("".into());
+            ui.set_pick_note("دارم برنامه‌ها رو می‌خونم…".into());
+            ui.set_pick_items(ModelRc::new(VecModel::from(Vec::<PickItem>::new())));
+            let weak = weak.clone();
+            let sh = sh.clone();
+            std::thread::spawn(move || {
+                let keep = sh.st.settings.lock().unwrap().blocked_apps.clone();
+                let entries = picker_entries(list_programs(), &keep);
+                *sh.pick_all.lock().unwrap() = entries;
+                let _ = weak.upgrade_in_event_loop(move |ui| rebuild_pick(&ui, &sh));
+            });
+        }
+    });
+    ui.on_pick_filter({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |_| rebuild_pick(&weak.unwrap(), &sh)
+    });
+    ui.on_pick_toggle({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |i| {
+            let Some((_, path)) = sh.pick_shown.lock().unwrap().get(i as usize).cloned() else { return };
+            let snap = update_settings(&sh, |s| {
+                if let Some(pos) = s.blocked_apps.iter().position(|x| x.eq_ignore_ascii_case(&path)) {
+                    s.blocked_apps.remove(pos);
+                } else {
+                    s.blocked_apps.push(path.clone());
+                }
+            });
+            let ui = weak.unwrap();
+            sync_settings_ui(&ui, &snap);
+            rebuild_pick(&ui, &sh);
+            if ui.get_connected() {
+                if snap.split_mode == 3 {
+                    let apps = snap.blocked_apps.clone();
+                    std::thread::spawn(move || {
+                        winfw::block_apps(&apps);
+                    });
+                } else if snap.split_mode != 0 {
+                    show_msg(&ui, "تغییر لیست از اتصال بعدی اعمال می‌شه", true);
+                }
+            }
         }
     });
     ui.on_app_remove({
