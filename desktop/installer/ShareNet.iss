@@ -42,6 +42,7 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 Source: "..\build\stage\ShareNet.exe";          DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\icon.ico";                DestDir: "{app}"; DestName: "ShareNet-orange.ico"; Flags: ignoreversion
 Source: "..\build\stage\tun2proxy-bin.exe";     DestDir: "{app}"; Flags: ignoreversion
+Source: "..\build\stage\sing-box.exe";           DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\stage\wintun.dll";            DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\stage\adb.exe";               DestDir: "{app}"; Flags: ignoreversion
 Source: "..\build\stage\AdbWinApi.dll";         DestDir: "{app}"; Flags: ignoreversion
@@ -60,6 +61,7 @@ Filename: "{app}\ShareNet.exe"; Description: "Launch ShareNet"; Flags: nowait po
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM tun2proxy-bin.exe"; Flags: runhidden; RunOnceId: "KillTun"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM sing-box.exe"; Flags: runhidden; RunOnceId: "KillSingBox"
 Filename: "{sys}\netsh.exe";    Parameters: "advfirewall firewall delete rule name=""ShareNet KillSwitch"""; Flags: runhidden; RunOnceId: "DelKillSwitch"
 Filename: "{sys}\netsh.exe";    Parameters: "advfirewall firewall delete rule name=""ShareNet AppBlock"""; Flags: runhidden; RunOnceId: "DelAppBlock"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM adb.exe";            Flags: runhidden; RunOnceId: "KillAdb"

@@ -2,7 +2,9 @@
 
 slint::include_modules!();
 
+mod relay;
 mod settings;
+mod singbox;
 mod tray;
 mod winfw;
 
@@ -24,6 +26,8 @@ use settings::Settings;
 const PORT: u16 = 1080;
 /// UDP gateway on the phone (see UdpGateway.kt); tun2proxy talks to it with --udpgw-server.
 const UDP_PORT: u16 = 7300;
+/// local front for the phone used by the split-tunnel engine (see relay.rs)
+const RELAY_PORT: u16 = 1081;
 const PKG: &str = "dev.imhamiddev.sharenet";
 const REPO: &str = "imhamiddev/Share-net";
 
@@ -38,6 +42,8 @@ struct Dev {
 
 struct AppState {
     tunnel: Mutex<Option<Child>>,
+    /// local SOCKS5/UDP front for the phone, only running with the split-tunnel engine
+    relay: Mutex<Option<relay::Relay>>,
     /// consecutive status checks in which the phone was missing while connected
     missing: AtomicU32,
     /// consecutive status checks in which the phone's proxy stopped answering while connected
@@ -321,6 +327,9 @@ fn kill_tunnel(st: &AppState) {
         let _ = child.kill();
         let _ = child.wait();
     }
+    if let Some(r) = st.relay.lock().unwrap().take() {
+        r.stop();
+    }
 }
 
 fn tunnel_alive(st: &AppState) -> bool {
@@ -438,6 +447,52 @@ fn spawn_tunnel(t2p: &Path, udp: bool) -> Result<Child, String> {
         .map_err(|e| format!("اجرای تونل ناموفق بود: {e}"))
 }
 
+/// Split-tunnel engine: our relay in front of the phone + sing-box deciding per program.
+fn start_split(st: &AppState, cfg: &Settings) -> Result<Child, String> {
+    let sb = find_tool("sing-box.exe")?;
+    let relay = relay::Relay::start(RELAY_PORT, PORT, UDP_PORT)
+        .map_err(|e| format!("پورت {RELAY_PORT} آزاد نیست ({e}). برنامه دیگه‌ای ازش استفاده می‌کنه؟"))?;
+    *st.relay.lock().unwrap() = Some(relay);
+
+    let dir = settings::data_dir().unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("singbox.json");
+    let log_path = dir.join("singbox.log");
+    std::fs::write(&cfg_path, singbox::config(cfg.split_mode, &cfg.blocked_apps, RELAY_PORT))
+        .map_err(|e| format!("ساخت فایل تنظیمات ناموفق بود: {e}"))?;
+    let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
+    let log2 = log.try_clone().map_err(|e| e.to_string())?;
+
+    let mut c = Command::new(&sb);
+    hide(&mut c);
+    if let Some(d) = sb.parent() {
+        c.current_dir(d); // wintun.dll lives next to it
+    }
+    c.args(["run", "-c"]).arg(&cfg_path).arg("--disable-color");
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log2))
+        .spawn()
+        .map_err(|e| format!("اجرای موتور تونل ناموفق بود: {e}"))?;
+    std::thread::sleep(Duration::from_millis(3000));
+    if let Ok(Some(code)) = child.try_wait() {
+        let tail: String = std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        kill_tunnel(st);
+        return Err(format!("موتور تونل بلافاصله بسته شد (کد {code}) {tail}"));
+    }
+    Ok(child)
+}
+
 /// Start the phone app (it starts the proxy service) and wait until the proxy answers.
 fn launch_and_wait_proxy(secs: u64) -> bool {
     let _ = adb(&[
@@ -462,6 +517,10 @@ fn connect(st: &AppState) -> Result<ConnectInfo, String> {
     let cfg = st.settings.lock().unwrap().clone();
     if cfg.cap_mb > 0 && cfg.used_bytes >= cfg.cap_mb * 1_048_576 {
         return Err("سقف حجم تموم شده؛ از «تنظیمات» مصرف رو صفر کن یا سقف رو بیشتر کن".into());
+    }
+    let split = matches!(cfg.split_mode, 1 | 2);
+    if split && cfg.blocked_apps.is_empty() {
+        return Err("حالت Split tunneling روشنه ولی لیست برنامه‌ها خالیه. از «تنظیمات» برنامه اضافه کن".into());
     }
     // a kill switch left over from an earlier drop would block the new tunnel as well
     if st.killed.swap(false, Ordering::SeqCst) {
@@ -507,26 +566,31 @@ fn connect(st: &AppState) -> Result<ConnectInfo, String> {
         }
     }
 
-    let t2p = find_tool("tun2proxy-bin.exe")?;
-    let mut child = spawn_tunnel(&t2p, udp_ok)?;
-    std::thread::sleep(Duration::from_millis(2500));
-    if let Ok(Some(code)) = child.try_wait() {
-        if udp_ok {
-            // this tunnel build may not know --udpgw-server: go on with TCP only
-            udp_ok = false;
-            child = spawn_tunnel(&t2p, false)?;
-            std::thread::sleep(Duration::from_millis(2500));
-            if let Ok(Some(code)) = child.try_wait() {
+    let child = if split {
+        start_split(st, &cfg)?
+    } else {
+        let t2p = find_tool("tun2proxy-bin.exe")?;
+        let mut child = spawn_tunnel(&t2p, udp_ok)?;
+        std::thread::sleep(Duration::from_millis(2500));
+        if let Ok(Some(code)) = child.try_wait() {
+            if udp_ok {
+                // this tunnel build may not know --udpgw-server: go on with TCP only
+                udp_ok = false;
+                child = spawn_tunnel(&t2p, false)?;
+                std::thread::sleep(Duration::from_millis(2500));
+                if let Ok(Some(code)) = child.try_wait() {
+                    return Err(format!("تونل بلافاصله بسته شد (کد {code}). برنامه را با دسترسی ادمین اجرا کنید"));
+                }
+            } else {
                 return Err(format!("تونل بلافاصله بسته شد (کد {code}). برنامه را با دسترسی ادمین اجرا کنید"));
             }
-        } else {
-            return Err(format!("تونل بلافاصله بسته شد (کد {code}). برنامه را با دسترسی ادمین اجرا کنید"));
         }
-    }
+        child
+    };
     *st.tunnel.lock().unwrap() = Some(child);
     st.expected.store(true, Ordering::SeqCst);
 
-    if !cfg.blocked_apps.is_empty() {
+    if cfg.split_mode == 3 && !cfg.blocked_apps.is_empty() {
         winfw::block_apps(&cfg.blocked_apps);
     }
 
@@ -607,7 +671,7 @@ fn restart_as_admin(st: &AppState) -> Result<(), String> {
 /// A previous run that crashed may have left a tunnel process (and blocked-program rules) behind.
 fn cleanup_stale() {
     let mut c = Command::new("taskkill");
-    c.args(["/F", "/IM", "tun2proxy-bin.exe"]);
+    c.args(["/F", "/IM", "tun2proxy-bin.exe", "/IM", "sing-box.exe"]);
     hide(&mut c);
     let _ = c.output();
     winfw::unblock_apps();
@@ -723,10 +787,11 @@ fn run_diagnostics(sh: &Shared) -> Vec<DiagRow> {
         rows.push(row(2, "دسترسی ادمین نداریم", "برنامه رو با دکمه «اجرا با دسترسی ادمین» دوباره باز کن"));
     }
 
-    let missing: Vec<&str> = ["adb.exe", "tun2proxy-bin.exe", "wintun.dll", "sharenet.apk"]
-        .into_iter()
-        .filter(|n| find_tool(n).is_err())
-        .collect();
+    let mut needed = vec!["adb.exe", "tun2proxy-bin.exe", "wintun.dll", "sharenet.apk"];
+    if matches!(cfg.split_mode, 1 | 2) {
+        needed.push("sing-box.exe");
+    }
+    let missing: Vec<&str> = needed.into_iter().filter(|n| find_tool(n).is_err()).collect();
     if missing.is_empty() {
         rows.push(row(0, "فایل‌های برنامه سالمن", ""));
     } else {
@@ -914,6 +979,9 @@ fn file_name(p: &str) -> String {
 fn sync_settings_ui(ui: &MainWindow, s: &Settings) {
     ui.set_kill_switch(s.kill_switch);
     ui.set_udp_on(s.udp);
+    ui.set_split_mode(s.split_mode as i32);
+    ui.set_split_desc(settings::split_mode_desc(s.split_mode).into());
+    ui.set_split_mode_text(settings::split_mode_text(s.split_mode).into());
     ui.set_cap_text(settings::cap_label(s.cap_mb).into());
     ui.set_usage_text(usage_label(s).into());
     let items: Vec<AppItem> = s
@@ -1269,6 +1337,7 @@ fn main() {
     let sh = Arc::new(Shared {
         st: AppState {
             tunnel: Mutex::new(None),
+            relay: Mutex::new(None),
             missing: AtomicU32::new(0),
             proxy_missing: AtomicU32::new(0),
             expected: AtomicBool::new(false),
@@ -1659,6 +1728,19 @@ fn main() {
             sync_settings_ui(&weak.unwrap(), &snap);
         }
     });
+    ui.on_split_mode_selected({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |m| {
+            let m = (m.clamp(0, 3)) as u8;
+            let snap = update_settings(&sh, |s| s.split_mode = m);
+            let ui = weak.unwrap();
+            sync_settings_ui(&ui, &snap);
+            if ui.get_connected() {
+                show_msg(&ui, "تغییر حالت از اتصال بعدی اعمال می‌شه", true);
+            }
+        }
+    });
     ui.on_usage_reset({
         let weak = ui.as_weak();
         let sh = sh.clone();
@@ -1684,11 +1766,16 @@ fn main() {
                         }
                     }
                 });
-                if tunnel_alive(&sh.st) {
+                if tunnel_alive(&sh.st) && snap.split_mode == 3 {
                     winfw::block_apps(&snap.blocked_apps);
                 }
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     ui.set_apps_busy(false);
+                    if snap.split_mode == 1 || snap.split_mode == 2 {
+                        if ui.get_connected() {
+                            show_msg(&ui, "تغییر لیست از اتصال بعدی اعمال می‌شه", true);
+                        }
+                    }
                     sync_settings_ui(&ui, &snap);
                 });
             });
@@ -1705,7 +1792,7 @@ fn main() {
                 }
             });
             sync_settings_ui(&weak.unwrap(), &snap);
-            if tunnel_alive(&sh.st) {
+            if tunnel_alive(&sh.st) && snap.split_mode == 3 {
                 let sh = sh.clone();
                 std::thread::spawn(move || {
                     winfw::block_apps(&snap.blocked_apps);

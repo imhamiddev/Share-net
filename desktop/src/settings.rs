@@ -14,8 +14,11 @@ pub struct Settings {
     pub cap_mb: u64,
     /// bytes used so far, across connections, until the user resets it
     pub used_bytes: u64,
-    /// programs that are cut off from the internet while ShareNet is connected
+    /// the program list used by `split_mode` (full paths to .exe files)
     pub blocked_apps: Vec<String>,
+    /// 0 = everything through the phone, 1 = only the listed programs through the phone,
+    /// 2 = everything except the listed programs, 3 = the listed programs get no internet at all
+    pub split_mode: u8,
 }
 
 impl Default for Settings {
@@ -26,6 +29,7 @@ impl Default for Settings {
             cap_mb: 0,
             used_bytes: 0,
             blocked_apps: Vec::new(),
+            split_mode: 0,
         }
     }
 }
@@ -73,5 +77,23 @@ pub fn cap_label(mb: u64) -> String {
         format!("{mb} MB")
     } else {
         format!("{} GB", mb / 1024)
+    }
+}
+
+pub fn split_mode_text(m: u8) -> &'static str {
+    match m {
+        1 => "فقط برنامه‌های انتخابی از گوشی",
+        2 => "همه به جز برنامه‌های انتخابی",
+        3 => "برنامه‌های انتخابی بی‌اینترنت",
+        _ => "همه برنامه‌ها از گوشی",
+    }
+}
+
+pub fn split_mode_desc(m: u8) -> &'static str {
+    match m {
+        1 => "فقط برنامه‌های لیست از اینترنت گوشی استفاده می‌کنن. بقیه از اینترنت خود PC می‌رن (اگه PC اینترنتی نداشته باشه، بی‌اینترنت می‌مونن).",
+        2 => "برنامه‌های لیست از اینترنت گوشی استفاده نمی‌کنن و مستقیم از اینترنت خود PC می‌رن. بقیه از گوشی.",
+        3 => "همه از گوشی می‌رن، ولی برنامه‌های لیست کلاً اینترنت ندارن (با Windows Firewall بسته می‌شن).",
+        _ => "هیچ فیلتری نیست و کل ترافیک PC از گوشی رد می‌شه.",
     }
 }

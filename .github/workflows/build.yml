@@ -85,6 +85,10 @@ jobs:
             Expand-Archive wt.zip -DestinationPath wt
             Copy-Item wt/wintun/bin/amd64/wintun.dll $stage
           }
+          # split-tunnel engine (pinned: ShareNet writes its config for this version)
+          gh release download v1.14.8 --repo SagerNet/sing-box --pattern "sing-box-1.14.8-windows-amd64.zip" --dir sb
+          Expand-Archive (Get-ChildItem sb/*.zip).FullName -DestinationPath sb/x
+          Copy-Item (Get-ChildItem sb/x -Recurse -Filter sing-box.exe | Select-Object -First 1).FullName $stage
           Get-ChildItem $stage | Select-Object Name, Length
 
       - uses: dtolnay/rust-toolchain@stable
