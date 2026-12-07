@@ -197,7 +197,7 @@ component StatCard inherits Rectangle {
     in property <string> label;
     in property <string> value;
     height: 54px;
-    preferred-width: 100px;
+    preferred-width: 88px;
     horizontal-stretch: 1;
     background: Pal.card;
     border-width: 1px;
@@ -219,27 +219,6 @@ component StatCard inherits Rectangle {
             font-weight: 700;
             horizontal-alignment: center;
         }
-    }
-}
-
-component LinkText inherits Rectangle {
-    in property <string> text;
-    callback clicked;
-    height: 26px;
-    HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
-        Text {
-            text: "\u{200F}" + root.text;
-            color: ta.has-hover ? Pal.lo : Pal.acc;
-            font-size: 12.5px;
-            font-weight: 700;
-            vertical-alignment: center;
-        }
-    }
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
     }
 }
 
@@ -434,13 +413,86 @@ component Orb inherits Rectangle {
     }
 }
 
+component Page inherits HorizontalLayout {
+    alignment: center;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        max-width: 640px;
+        padding-top: 4px;
+        spacing: 8px;
+        @children
+    }
+}
+
+component Note inherits Rectangle {
+    in property <string> text;
+    in property <bool> info;
+    background: root.info ? Pal.card : Pal.err-bg;
+    border-width: 1px;
+    border-color: root.info ? Pal.line : Pal.err-line;
+    border-radius: 14px;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        Text {
+            text: "\u{200F}" + root.text;
+            wrap: word-wrap;
+            font-size: 13px;
+            color: root.info ? Pal.info-text : Pal.err-text;
+            horizontal-alignment: right;
+        }
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> active;
+    callback clicked;
+    height: 64px;
+    border-radius: 16px;
+    background: root.active ? Pal.soft : (ta.has-hover ? Pal.off-fill : transparent);
+    VerticalLayout {
+        alignment: center;
+        spacing: 5px;
+        HorizontalLayout {
+            alignment: center;
+            Path {
+                width: 24px;
+                height: 24px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: root.icon;
+                stroke: root.active ? Pal.acc : Pal.mute;
+                stroke-width: 1.9px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                fill: transparent;
+            }
+        }
+        Text {
+            text: "\u{200F}" + root.label;
+            font-size: 11px;
+            font-weight: 700;
+            color: root.active ? Pal.lo : Pal.mute;
+            horizontal-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 export component MainWindow inherits Window {
     title: "ShareNet";
     icon: @image-url("../../assets/icon.png");
-    preferred-width: 420px;
-    preferred-height: 700px;
-    min-width: 360px;
-    min-height: 580px;
+    preferred-width: 900px;
+    preferred-height: 580px;
+    min-width: 780px;
+    min-height: 520px;
     background: Pal.bg;
     default-font-family: "Vazirmatn";
     default-font-size: 14px;
@@ -467,6 +519,7 @@ export component MainWindow inherits Window {
     in-out property <string> install-text: "نصب روی گوشی";
 
     in-out property <int> prev-view: 0;
+    in-out property <int> base-view: 0;
     in-out property <string> ip-country: "";
     in-out property <string> down-text: "0 B/s";
     in-out property <string> up-text: "0 B/s";
@@ -545,36 +598,6 @@ export component MainWindow inherits Window {
         }
     }
 
-    // light / dark switch (orange sun or moon)
-    Rectangle {
-        x: 12px;
-        y: 16px;
-        width: 40px;
-        height: 40px;
-        border-radius: 20px;
-        background: sw.has-hover ? Pal.soft : transparent;
-        Path {
-            width: 22px;
-            height: 22px;
-            x: 9px;
-            y: 9px;
-            viewbox-width: 24;
-            viewbox-height: 24;
-            commands: root.dark
-                ? "M12 8 A4 4 0 1 0 12 16 A4 4 0 1 0 12 8 Z M12 1.8 L12 4.2 M12 19.8 L12 22.2 M1.8 12 L4.2 12 M19.8 12 L22.2 12 M4.8 4.8 L6.5 6.5 M17.5 17.5 L19.2 19.2 M4.8 19.2 L6.5 17.5 M17.5 6.5 L19.2 4.8"
-                : "M20.5 14.5 A8.5 8.5 0 1 1 9.5 3.5 A7 7 0 0 0 20.5 14.5 Z";
-            fill: Pal.acc;
-            stroke: Pal.acc;
-            stroke-width: root.dark ? 2px : 0.6px;
-            stroke-line-cap: round;
-            stroke-line-join: round;
-        }
-        sw := TouchArea {
-            mouse-cursor: pointer;
-            clicked => { root.theme-toggled(); }
-        }
-    }
-
     // soft orange glow at the top
     Rectangle {
         y: 0px;
@@ -582,913 +605,949 @@ export component MainWindow inherits Window {
         background: @linear-gradient(180deg, #FF9A3D29 0%, #FF9A3D00 100%);
     }
 
-    VerticalLayout {
-        padding-left: 22px;
-        padding-right: 22px;
-        padding-top: 22px;
-        padding-bottom: 14px;
+    HorizontalLayout {
         spacing: 0px;
 
-        // ---- header
-        VerticalLayout {
-            spacing: 4px;
-            HorizontalLayout {
-                alignment: center;
-                spacing: 9px;
-                Rectangle {
-                    width: 30px;
-                    height: 30px;
-                    border-radius: 10px;
-                    background: @linear-gradient(145deg, #FFA040 0%, #FF6200 100%);
-                    Path {
-                        width: 18px;
-                        height: 18px;
-                        x: 6px;
-                        y: 6px;
-                        viewbox-width: 24;
-                        viewbox-height: 24;
-                        commands: "M12 3.5 L12 11.5 M7 6.6 A7 7 0 1 0 17 6.6";
-                        stroke: white;
-                        stroke-width: 1.9px;
-                        stroke-line-cap: round;
-                        fill: transparent;
+        // ---- sidebar (left)
+        Rectangle {
+            width: 96px;
+            background: Pal.card;
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                background: Pal.line;
+            }
+            VerticalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 18px;
+                padding-bottom: 14px;
+                spacing: 6px;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: 13px;
+                        background: @linear-gradient(145deg, #FFA040 0%, #FF6200 100%);
+                        Path {
+                            width: 22px;
+                            height: 22px;
+                            x: 9px;
+                            y: 9px;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: "M12 3.5 L12 11.5 M7 6.6 A7 7 0 1 0 17 6.6";
+                            stroke: white;
+                            stroke-width: 1.9px;
+                            stroke-line-cap: round;
+                            fill: transparent;
+                        }
                     }
                 }
                 Text {
                     text: "ShareNet";
-                    font-size: 22px;
-                    font-weight: 700;
-                    color: Pal.text;
-                    vertical-alignment: center;
-                }
-            }
-            Text {
-                text: "\u{200F}" + "اینترنت گوشی، روی کل کامپیوتر";
-                color: Pal.mute;
-                font-size: 13px;
-                horizontal-alignment: center;
-            }
-        }
-
-        // ---- update banner
-        if root.update-visible : VerticalLayout {
-            padding-top: 14px;
-            Rectangle {
-                height: 50px;
-                background: Pal.card;
-                border-width: 1px;
-                border-color: Pal.line;
-                border-radius: 16px;
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 14px;
-                    alignment: space-between;
-                    VerticalLayout {
-                        alignment: center;
-                        SoftButton {
-                            text: "\u{200F}" + "بروزرسانی";
-                            enabled: !root.busy;
-                            clicked => { root.update-clicked(); }
-                        }
-                    }
-                    Text {
-                        text: "\u{200F}" + root.update-text;
-                        color: Pal.text;
-                        font-size: 13px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-        }
-
-        // ---- the phone app is too old for stats / UDP: offer the update, never do it silently
-        if root.phone-outdated : VerticalLayout {
-            padding-top: 12px;
-            Rectangle {
-                height: 54px;
-                background: Pal.card;
-                border-width: 1px;
-                border-color: Pal.line;
-                border-radius: 16px;
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 14px;
-                    spacing: 10px;
-                    VerticalLayout {
-                        alignment: center;
-                        SoftButton {
-                            width: 118px;
-                            text: "\u{200F}" + "آپدیت اپ گوشی";
-                            enabled: !root.busy;
-                            clicked => { root.phone-update-clicked(); }
-                        }
-                    }
-                    Text {
-                        text: "\u{200F}" + "اپ گوشی قدیمیه؛ آمار و UDP کار نمی‌کنه";
-                        color: Pal.text;
-                        font-size: 12.5px;
-                        font-weight: 700;
-                        wrap: word-wrap;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                }
-            }
-        }
-
-        // ---- kill switch is holding the internet shut
-        if root.kill-active : VerticalLayout {
-            padding-top: 12px;
-            Rectangle {
-                height: 54px;
-                background: Pal.err-bg;
-                border-width: 1px;
-                border-color: Pal.err-line;
-                border-radius: 16px;
-                HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 14px;
-                    spacing: 10px;
-                    VerticalLayout {
-                        alignment: center;
-                        SoftButton {
-                            width: 118px;
-                            text: "\u{200F}" + "اینترنت عادی";
-                            clicked => { root.kill-release(); }
-                        }
-                    }
-                    Text {
-                        text: "\u{200F}" + "کیل سویچ فعاله؛ اینترنت PC بسته‌ست";
-                        color: Pal.err-text;
-                        font-size: 12.5px;
-                        font-weight: 700;
-                        wrap: word-wrap;
-                        horizontal-alignment: right;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                }
-            }
-        }
-
-        // ---- content
-        Rectangle {
-            vertical-stretch: 1;
-
-            if root.view == 0 : VerticalLayout {
-                alignment: center;
-                spacing: 2px;
-                HorizontalLayout {
-                    alignment: center;
-                    Orb {
-                        on: root.connected;
-                        busy: root.busy;
-                        clicked => { root.orb-clicked(); }
-                    }
-                }
-                Text {
-                    text: "\u{200F}" + root.title-text;
-                    font-size: 28px;
-                    font-weight: 700;
-                    color: root.connected ? Pal.lo : Pal.text;
-                    horizontal-alignment: center;
-                }
-                HorizontalLayout {
-                    alignment: center;
-                    Text {
-                        text: "\u{200F}" + root.sub-text;
-                        color: Pal.mute;
-                        font-size: 14px;
-                        wrap: word-wrap;
-                        horizontal-alignment: center;
-                        max-width: 310px;
-                    }
-                }
-                if root.ip-visible : HorizontalLayout {
-                    alignment: center;
-                    padding-top: 14px;
-                    Rectangle {
-                        height: 38px;
-                        background: Pal.card;
-                        border-width: 1px;
-                        border-color: Pal.line;
-                        border-radius: 19px;
-                        HorizontalLayout {
-                            padding-left: 18px;
-                            padding-right: 18px;
-                            spacing: 10px;
-                            if root.ip-country != "" : Text {
-                                text: root.ip-country;
-                                color: Pal.mute;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: root.ip-text;
-                                color: Pal.lo;
-                                font-size: 15px;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                            }
-                            Text {
-                                text: "\u{200F}" + "آیپی تو";
-                                color: Pal.mute;
-                                font-size: 12.5px;
-                                vertical-alignment: center;
-                            }
-                        }
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.ip-refresh(); }
-                        }
-                    }
-                }
-                if root.connected : HorizontalLayout {
-                    padding-top: 10px;
-                    spacing: 8px;
-                    StatCard { label: "مصرف این اتصال"; value: root.used-text; }
-                    StatCard { label: "آپلود"; value: root.up-text; }
-                    StatCard { label: "دانلود"; value: root.down-text; }
-                }
-            }
-
-            if root.view == 1 : VerticalLayout {
-                padding-top: 12px;
-                spacing: 10px;
-                HorizontalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 74px;
-                        height: 74px;
-                        border-radius: 37px;
-                        background: Pal.soft;
-                        Text {
-                            text: root.gate-icon;
-                            font-size: 34px;
-                            font-weight: 700;
-                            color: Pal.lo;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-                Text {
-                    text: "\u{200F}" + root.gate-title;
-                    font-size: 20px;
+                    font-size: 12px;
                     font-weight: 700;
                     color: Pal.text;
                     horizontal-alignment: center;
                 }
-                HorizontalLayout {
-                    alignment: center;
-                    Text {
-                        text: "\u{200F}" + root.gate-text;
-                        color: Pal.mute;
-                        font-size: 13.5px;
-                        wrap: word-wrap;
-                        horizontal-alignment: center;
-                        max-width: 340px;
+                Rectangle { height: 10px; }
+                NavItem {
+                    icon: "M3 11 L12 3 L21 11 M5 9.5 V20 H19 V9.5";
+                    label: "خانه";
+                    active: root.view < 2;
+                    clicked => {
+                        if (root.view >= 2) {
+                            root.view = root.base-view;
+                            root.back-clicked();
+                        }
                     }
                 }
-                for step[i] in root.gate-steps : Rectangle {
-                    background: Pal.card;
-                    border-width: 1px;
-                    border-color: Pal.line;
-                    border-radius: 14px;
-                    HorizontalLayout {
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        padding-top: 10px;
-                        padding-bottom: 10px;
-                        spacing: 11px;
-                        Text {
-                            text: "\u{200F}" + step;
-                            wrap: word-wrap;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
-                            font-size: 13px;
-                            color: Pal.step-text;
-                            horizontal-stretch: 1;
-                        }
-                        VerticalLayout {
-                            alignment: start;
-                            Rectangle {
-                                width: 23px;
-                                height: 23px;
-                                border-radius: 12px;
-                                background: @linear-gradient(145deg, #FFA040 0%, #FF6200 100%);
-                                Text {
-                                    text: ["۱", "۲", "۳", "۴", "۵"][i];
-                                    color: white;
-                                    font-size: 12px;
-                                    font-weight: 700;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
+                NavItem {
+                    icon: "M4 4 H10 V10 H4 Z M14 4 H20 V10 H14 Z M4 14 H10 V20 H4 Z M14 14 H20 V20 H14 Z";
+                    label: "برنامه‌ها";
+                    active: root.view == 4 || root.view == 5;
+                    clicked => { root.view = 4; }
+                }
+                NavItem {
+                    icon: "M4 7 H20 M4 17 H20 M9 4 V10 M15 14 V20";
+                    label: "تنظیمات";
+                    active: root.view == 3;
+                    clicked => {
+                        root.view = 3;
+                        root.open-settings();
+                    }
+                }
+                NavItem {
+                    icon: "M3 12 H8 L10.5 5 L13.5 19 L16 12 H21";
+                    label: "تشخیص مشکل";
+                    active: root.view == 2;
+                    clicked => {
+                        root.view = 2;
+                        root.open-diag();
                     }
                 }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
                     alignment: center;
-                    if root.gate-kind == "no_device" || root.gate-kind == "unauthorized" : PrimaryButton {
-                        text: "\u{200F}" + root.recheck-text;
-                        enabled: root.recheck-text == "یه بار دیگه چک کن";
-                        clicked => { root.recheck-clicked(); }
-                    }
-                    if root.gate-kind == "no_app" : PrimaryButton {
-                        text: "\u{200F}" + root.install-text;
-                        enabled: !root.busy;
-                        clicked => { root.install-clicked(); }
-                    }
-                    if root.gate-kind == "admin" : PrimaryButton {
-                        text: "\u{200F}" + "اجرا با دسترسی ادمین";
-                        clicked => { root.admin-clicked(); }
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: 20px;
+                        background: sw.has-hover ? Pal.soft : transparent;
+                        Path {
+                            width: 22px;
+                            height: 22px;
+                            x: 9px;
+                            y: 9px;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: root.dark
+                ? "M12 8 A4 4 0 1 0 12 16 A4 4 0 1 0 12 8 Z M12 1.8 L12 4.2 M12 19.8 L12 22.2 M1.8 12 L4.2 12 M19.8 12 L22.2 12 M4.8 4.8 L6.5 6.5 M17.5 17.5 L19.2 19.2 M4.8 19.2 L6.5 17.5 M17.5 6.5 L19.2 4.8"
+                : "M20.5 14.5 A8.5 8.5 0 1 1 9.5 3.5 A7 7 0 0 0 20.5 14.5 Z";
+                            fill: Pal.acc;
+                            stroke: Pal.acc;
+                            stroke-width: root.dark ? 2px : 0.6px;
+                            stroke-line-cap: round;
+                            stroke-line-join: round;
+                        }
+                        sw := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.theme-toggled(); }
+                        }
                     }
                 }
             }
+        }
 
-            if root.view == 2 : VerticalLayout {
-                padding-top: 6px;
-                spacing: 8px;
-                Text {
-                    text: "\u{200F}" + "تشخیص مشکل";
-                    font-size: 20px;
-                    font-weight: 700;
-                    color: Pal.text;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    text: "\u{200F}" + root.diag-note;
-                    color: Pal.mute;
-                    font-size: 12.5px;
-                    wrap: word-wrap;
-                    horizontal-alignment: center;
-                }
-                Flickable {
-                    vertical-stretch: 1;
-                    content-height: root.diag-height;
-                    VerticalLayout {
-                        width: parent.width;
-                        spacing: 8px;
-                        for item in root.diag-items : DiagRow {
-                            state: item.state;
-                            title: item.title;
-                            hint: item.hint;
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: center;
-                    SoftButton {
-                        width: 118px;
-                        text: "\u{200F}" + "ذخیره گزارش";
-                        enabled: !root.diag-busy;
-                        clicked => { root.diag-save(); }
-                    }
-                    SoftButton {
-                        width: 118px;
-                        text: "\u{200F}" + "آپدیت اپ گوشی";
-                        enabled: !root.busy;
-                        clicked => { root.diag-install(); }
-                    }
-                    SoftButton {
-                        width: 118px;
-                        text: "\u{200F}" + "دوباره چک";
-                        enabled: !root.diag-busy;
-                        clicked => { root.diag-run(); }
-                    }
-                }
-                GhostButton {
-                    text: "\u{200F}" + "برگشت";
-                    clicked => {
-                        root.view = root.prev-view;
-                        root.back-clicked();
-                    }
-                }
-            }
+        // ---- main column
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding-left: 26px;
+            padding-right: 26px;
+            padding-top: 18px;
+            padding-bottom: 16px;
+            spacing: 0px;
 
-            if root.view == 3 : VerticalLayout {
-                padding-top: 6px;
-                spacing: 9px;
-                Text {
-                    text: "\u{200F}" + "تنظیمات";
-                    font-size: 20px;
-                    font-weight: 700;
-                    color: Pal.text;
-                    horizontal-alignment: center;
-                }
-                ToggleCard {
-                    title: "کیل سویچ";
-                    desc: "اگه گوشی ناگهانی قطع شد، اینترنت PC هم بسته می‌شه تا آیپی واقعیت لو نره";
-                    on: root.kill-switch;
-                    toggled(v) => { root.kill-toggled(v); }
-                }
-                ToggleCard {
-                    title: "پشتیبانی UDP";
-                    desc: "بازی آنلاین و تماس تصویری هم از گوشی رد بشن (نیاز به آپدیت اپ گوشی)";
-                    on: root.udp-on;
-                    toggled(v) => { root.udp-toggled(v); }
-                }
+            // ---- update banner
+            if root.update-visible : VerticalLayout {
+                padding-top: 14px;
                 Rectangle {
-                    height: 118px;
-                    background: Pal.card;
-                    border-width: 1px;
-                    border-color: Pal.line;
-                    border-radius: 16px;
-                    VerticalLayout {
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        padding-top: 12px;
-                        padding-bottom: 10px;
-                        spacing: 8px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Rectangle {
-                                width: 30px;
-                                height: 30px;
-                                border-radius: 15px;
-                                background: m1.has-hover ? Pal.soft-hi : Pal.soft;
-                                Text {
-                                    text: "−";
-                                    color: Pal.lo;
-                                    font-size: 18px;
-                                    font-weight: 700;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                                m1 := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.cap-prev(); }
-                                }
-                            }
-                            Text {
-                                text: root.cap-text;
-                                min-width: 76px;
-                                color: Pal.lo;
-                                font-size: 14px;
-                                font-weight: 700;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                            }
-                            Rectangle {
-                                width: 30px;
-                                height: 30px;
-                                border-radius: 15px;
-                                background: m2.has-hover ? Pal.soft-hi : Pal.soft;
-                                Text {
-                                    text: "+";
-                                    color: Pal.lo;
-                                    font-size: 18px;
-                                    font-weight: 700;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                                m2 := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.cap-next(); }
-                                }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                            Text {
-                                text: "\u{200F}" + "سقف حجم";
-                                color: Pal.text;
-                                font-size: 14px;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            SoftButton {
-                                text: "\u{200F}" + "صفر کردن";
-                                clicked => { root.usage-reset(); }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                            Text {
-                                text: "\u{200F}" + root.usage-text;
-                                color: Pal.mute;
-                                font-size: 12.5px;
-                                vertical-alignment: center;
-                            }
-                        }
-                        Text {
-                            text: "\u{200F}" + "به ۸۰٪ که برسه هشدار می‌ده و به سقف که برسه اتصال قطع می‌شه";
-                            color: Pal.dim;
-                            font-size: 11px;
-                            wrap: word-wrap;
-                            horizontal-alignment: right;
-                        }
-                    }
-                }
-                Rectangle {
-                    height: 74px;
+                    height: 50px;
                     background: Pal.card;
                     border-width: 1px;
                     border-color: Pal.line;
                     border-radius: 16px;
                     HorizontalLayout {
-                        padding-left: 16px;
+                        padding-left: 10px;
+                        padding-right: 14px;
+                        alignment: space-between;
+                        VerticalLayout {
+                            alignment: center;
+                            SoftButton {
+                                text: "\u{200F}" + "بروزرسانی";
+                                enabled: !root.busy;
+                                clicked => { root.update-clicked(); }
+                            }
+                        }
+                        Text {
+                            text: "\u{200F}" + root.update-text;
+                            color: Pal.text;
+                            font-size: 13px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // ---- the phone app is too old for stats / UDP: offer the update, never do it silently
+            if root.phone-outdated : VerticalLayout {
+                padding-top: 12px;
+                Rectangle {
+                    height: 54px;
+                    background: Pal.card;
+                    border-width: 1px;
+                    border-color: Pal.line;
+                    border-radius: 16px;
+                    HorizontalLayout {
+                        padding-left: 10px;
                         padding-right: 14px;
                         spacing: 10px;
                         VerticalLayout {
                             alignment: center;
-                            Path {
-                                width: 12px;
-                                height: 16px;
-                                viewbox-width: 24;
-                                viewbox-height: 24;
-                                commands: "M16 3 L7 12 L16 21";
-                                stroke: Pal.mute;
-                                stroke-width: 3px;
-                                stroke-line-cap: round;
-                                stroke-line-join: round;
-                                fill: transparent;
+                            SoftButton {
+                                width: 118px;
+                                text: "\u{200F}" + "آپدیت اپ گوشی";
+                                enabled: !root.busy;
+                                clicked => { root.phone-update-clicked(); }
                             }
                         }
-                        VerticalLayout {
+                        Text {
+                            text: "\u{200F}" + "اپ گوشی قدیمیه؛ آمار و UDP کار نمی‌کنه";
+                            color: Pal.text;
+                            font-size: 12.5px;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
                             horizontal-stretch: 1;
+                        }
+                    }
+                }
+            }
+
+            // ---- kill switch is holding the internet shut
+            if root.kill-active : VerticalLayout {
+                padding-top: 12px;
+                Rectangle {
+                    height: 54px;
+                    background: Pal.err-bg;
+                    border-width: 1px;
+                    border-color: Pal.err-line;
+                    border-radius: 16px;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        VerticalLayout {
                             alignment: center;
-                            spacing: 2px;
-                            Text {
-                                text: "\u{200F}" + "برنامه‌ها (Split tunneling)";
-                                font-size: 14px;
-                                font-weight: 700;
-                                color: Pal.text;
-                                horizontal-alignment: right;
+                            SoftButton {
+                                width: 118px;
+                                text: "\u{200F}" + "اینترنت عادی";
+                                clicked => { root.kill-release(); }
+                            }
+                        }
+                        Text {
+                            text: "\u{200F}" + "کیل سویچ فعاله؛ اینترنت PC بسته‌ست";
+                            color: Pal.err-text;
+                            font-size: 12.5px;
+                            font-weight: 700;
+                            wrap: word-wrap;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+            }
+
+            // ---- content
+            Rectangle {
+                vertical-stretch: 1;
+
+                if root.view == 0 : HorizontalLayout {
+                    spacing: 22px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+                            HorizontalLayout {
+                                alignment: center;
+                                Orb {
+                                    on: root.connected;
+                                    busy: root.busy;
+                                    clicked => { root.orb-clicked(); }
+                                }
                             }
                             Text {
-                                text: "\u{200F}" + root.split-mode-text;
-                                font-size: 11.5px;
-                                color: Pal.mute;
+                                text: "\u{200F}" + root.title-text;
+                                font-size: 28px;
+                                font-weight: 700;
+                                color: root.connected ? Pal.lo : Pal.text;
+                                horizontal-alignment: center;
+                            }
+                            HorizontalLayout {
+                                alignment: center;
+                                Text {
+                                    text: "\u{200F}" + root.sub-text;
+                                    color: Pal.mute;
+                                    font-size: 14px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                    max-width: 310px;
+                                }
+                            }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 10px;
+                            if root.ip-visible : HorizontalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    height: 38px;
+                                    background: Pal.card;
+                                    border-width: 1px;
+                                    border-color: Pal.line;
+                                    border-radius: 19px;
+                                    HorizontalLayout {
+                                        padding-left: 18px;
+                                        padding-right: 18px;
+                                        spacing: 10px;
+                                        if root.ip-country != "" : Text {
+                                            text: root.ip-country;
+                                            color: Pal.mute;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: root.ip-text;
+                                            color: Pal.lo;
+                                            font-size: 15px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: "\u{200F}" + "آیپی تو";
+                                            color: Pal.mute;
+                                            font-size: 12.5px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.ip-refresh(); }
+                                    }
+                                }
+                            }
+                            if root.connected : HorizontalLayout {
+                                spacing: 8px;
+                                StatCard { label: "مصرف این اتصال"; value: root.used-text; }
+                                StatCard { label: "آپلود"; value: root.up-text; }
+                                StatCard { label: "دانلود"; value: root.down-text; }
+                            }
+                        Rectangle {
+                            height: root.devices.length > 1 ? 108px : 64px;
+                            background: Pal.card;
+                            border-width: 1px;
+                            border-color: Pal.line;
+                            border-radius: 18px;
+                            VerticalLayout {
+                                HorizontalLayout {
+                                    height: 64px;
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    spacing: 13px;
+                                    Text {
+                                        text: root.phone-text;
+                                        color: Pal.mute;
+                                        font-size: 12px;
+                                        horizontal-alignment: left;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Text {
+                                        text: "\u{200F}" + "گوشی";
+                                        color: Pal.text;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 10px;
+                                            height: 10px;
+                                            border-radius: 5px;
+                                            background: root.dev-ok ? Pal.acc : Pal.dot-off;
+                                        }
+                                    }
+                                }
+                                if root.devices.length > 1 : HorizontalLayout {
+                                    height: 38px;
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 6px;
+                                    alignment: end;
+                                    for d[i] in root.devices : Chip {
+                                        text: d.name;
+                                        selected: d.selected;
+                                        enabled: !root.connected && !root.busy;
+                                        clicked => { root.device-selected(i); }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.error-text != "" : Note {
+                            text: root.error-text;
+                            info: root.error-info;
+                        }
+                        Text {
+                            text: "\u{200F}" + "USB debugging روشن باشه";
+                            color: Pal.dim;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                if root.view == 1 : Page {
+                    HorizontalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 74px;
+                            height: 74px;
+                            border-radius: 37px;
+                            background: Pal.soft;
+                            Text {
+                                text: root.gate-icon;
+                                font-size: 34px;
+                                font-weight: 700;
+                                color: Pal.lo;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    Text {
+                        text: "\u{200F}" + root.gate-title;
+                        font-size: 20px;
+                        font-weight: 700;
+                        color: Pal.text;
+                        horizontal-alignment: center;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        Text {
+                            text: "\u{200F}" + root.gate-text;
+                            color: Pal.mute;
+                            font-size: 13.5px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                            max-width: 340px;
+                        }
+                    }
+                    for step[i] in root.gate-steps : Rectangle {
+                        background: Pal.card;
+                        border-width: 1px;
+                        border-color: Pal.line;
+                        border-radius: 14px;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 10px;
+                            padding-bottom: 10px;
+                            spacing: 11px;
+                            Text {
+                                text: "\u{200F}" + step;
+                                wrap: word-wrap;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                font-size: 13px;
+                                color: Pal.step-text;
+                                horizontal-stretch: 1;
+                            }
+                            VerticalLayout {
+                                alignment: start;
+                                Rectangle {
+                                    width: 23px;
+                                    height: 23px;
+                                    border-radius: 12px;
+                                    background: @linear-gradient(145deg, #FFA040 0%, #FF6200 100%);
+                                    Text {
+                                        text: ["۱", "۲", "۳", "۴", "۵"][i];
+                                        color: white;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout {
+                        alignment: center;
+                        if root.gate-kind == "no_device" || root.gate-kind == "unauthorized" : PrimaryButton {
+                            text: "\u{200F}" + root.recheck-text;
+                            enabled: root.recheck-text == "یه بار دیگه چک کن";
+                            clicked => { root.recheck-clicked(); }
+                        }
+                        if root.gate-kind == "no_app" : PrimaryButton {
+                            text: "\u{200F}" + root.install-text;
+                            enabled: !root.busy;
+                            clicked => { root.install-clicked(); }
+                        }
+                        if root.gate-kind == "admin" : PrimaryButton {
+                            text: "\u{200F}" + "اجرا با دسترسی ادمین";
+                            clicked => { root.admin-clicked(); }
+                        }
+                    }
+                }
+
+                if root.view == 2 : Page {
+                    Text {
+                        text: "\u{200F}" + "تشخیص مشکل";
+                        font-size: 20px;
+                        font-weight: 700;
+                        color: Pal.text;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "\u{200F}" + root.diag-note;
+                        color: Pal.mute;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-height: root.diag-height;
+                        VerticalLayout {
+                            width: parent.width;
+                            spacing: 8px;
+                            for item in root.diag-items : DiagRow {
+                                state: item.state;
+                                title: item.title;
+                                hint: item.hint;
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: center;
+                        SoftButton {
+                            width: 118px;
+                            text: "\u{200F}" + "ذخیره گزارش";
+                            enabled: !root.diag-busy;
+                            clicked => { root.diag-save(); }
+                        }
+                        SoftButton {
+                            width: 118px;
+                            text: "\u{200F}" + "آپدیت اپ گوشی";
+                            enabled: !root.busy;
+                            clicked => { root.diag-install(); }
+                        }
+                        SoftButton {
+                            width: 118px;
+                            text: "\u{200F}" + "دوباره چک";
+                            enabled: !root.diag-busy;
+                            clicked => { root.diag-run(); }
+                        }
+                    }
+                    GhostButton {
+                        text: "\u{200F}" + "برگشت";
+                        clicked => {
+                            root.view = root.prev-view;
+                            root.back-clicked();
+                        }
+                    }
+                }
+
+                if root.view == 3 : Page {
+                    Text {
+                        text: "\u{200F}" + "تنظیمات";
+                        font-size: 20px;
+                        font-weight: 700;
+                        color: Pal.text;
+                        horizontal-alignment: center;
+                    }
+                    ToggleCard {
+                        title: "کیل سویچ";
+                        desc: "اگه گوشی ناگهانی قطع شد، اینترنت PC هم بسته می‌شه تا آیپی واقعیت لو نره";
+                        on: root.kill-switch;
+                        toggled(v) => { root.kill-toggled(v); }
+                    }
+                    ToggleCard {
+                        title: "پشتیبانی UDP";
+                        desc: "بازی آنلاین و تماس تصویری هم از گوشی رد بشن (نیاز به آپدیت اپ گوشی)";
+                        on: root.udp-on;
+                        toggled(v) => { root.udp-toggled(v); }
+                    }
+                    Rectangle {
+                        height: 118px;
+                        background: Pal.card;
+                        border-width: 1px;
+                        border-color: Pal.line;
+                        border-radius: 16px;
+                        VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 12px;
+                            padding-bottom: 10px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 30px;
+                                    height: 30px;
+                                    border-radius: 15px;
+                                    background: m1.has-hover ? Pal.soft-hi : Pal.soft;
+                                    Text {
+                                        text: "−";
+                                        color: Pal.lo;
+                                        font-size: 18px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    m1 := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.cap-prev(); }
+                                    }
+                                }
+                                Text {
+                                    text: root.cap-text;
+                                    min-width: 76px;
+                                    color: Pal.lo;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    width: 30px;
+                                    height: 30px;
+                                    border-radius: 15px;
+                                    background: m2.has-hover ? Pal.soft-hi : Pal.soft;
+                                    Text {
+                                        text: "+";
+                                        color: Pal.lo;
+                                        font-size: 18px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                    m2 := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.cap-next(); }
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text {
+                                    text: "\u{200F}" + "سقف حجم";
+                                    color: Pal.text;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                SoftButton {
+                                    text: "\u{200F}" + "صفر کردن";
+                                    clicked => { root.usage-reset(); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text {
+                                    text: "\u{200F}" + root.usage-text;
+                                    color: Pal.mute;
+                                    font-size: 12.5px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Text {
+                                text: "\u{200F}" + "به ۸۰٪ که برسه هشدار می‌ده و به سقف که برسه اتصال قطع می‌شه";
+                                color: Pal.dim;
+                                font-size: 11px;
                                 wrap: word-wrap;
                                 horizontal-alignment: right;
                             }
                         }
                     }
-                    TouchArea {
-                        mouse-cursor: pointer;
+                    Rectangle {
+                        height: 74px;
+                        background: Pal.card;
+                        border-width: 1px;
+                        border-color: Pal.line;
+                        border-radius: 16px;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 14px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                Path {
+                                    width: 12px;
+                                    height: 16px;
+                                    viewbox-width: 24;
+                                    viewbox-height: 24;
+                                    commands: "M16 3 L7 12 L16 21";
+                                    stroke: Pal.mute;
+                                    stroke-width: 3px;
+                                    stroke-line-cap: round;
+                                    stroke-line-join: round;
+                                    fill: transparent;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: "\u{200F}" + "برنامه‌ها (Split tunneling)";
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    color: Pal.text;
+                                    horizontal-alignment: right;
+                                }
+                                Text {
+                                    text: "\u{200F}" + root.split-mode-text;
+                                    font-size: 11.5px;
+                                    color: Pal.mute;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.view = 4; }
+                        }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    GhostButton {
+                        text: "\u{200F}" + "برگشت";
+                        clicked => {
+                            root.view = root.prev-view;
+                            root.back-clicked();
+                        }
+                    }
+                }
+
+                if root.view == 4 : Page {
+                    Text {
+                        text: "Split tunneling";
+                        font-size: 20px;
+                        font-weight: 700;
+                        color: Pal.text;
+                        horizontal-alignment: center;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: center;
+                        Chip { text: "مسدود"; selected: root.split-mode == 3; clicked => { root.split-mode-selected(3); } }
+                        Chip { text: "به جز این‌ها"; selected: root.split-mode == 2; clicked => { root.split-mode-selected(2); } }
+                        Chip { text: "فقط این‌ها"; selected: root.split-mode == 1; clicked => { root.split-mode-selected(1); } }
+                        Chip { text: "همه"; selected: root.split-mode == 0; clicked => { root.split-mode-selected(0); } }
+                    }
+                    Text {
+                        text: "\u{200F}" + root.split-desc;
+                        color: Pal.mute;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        horizontal-alignment: right;
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        min-height: 120px;
+                        opacity: root.split-mode == 0 ? 0.5 : 1.0;
+                        background: Pal.card;
+                        border-width: 1px;
+                        border-color: Pal.line;
+                        border-radius: 16px;
+                        VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 12px;
+                            padding-bottom: 8px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    SoftButton {
+                                        text: "\u{200F}" + "افزودن";
+                                        clicked => {
+                                            root.view = 5;
+                                            root.pick-open();
+                                        }
+                                    }
+                                    SoftButton {
+                                        text: "\u{200F}" + "فایل…";
+                                        enabled: !root.apps-busy;
+                                        clicked => { root.app-add(); }
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Text {
+                                    text: "\u{200F}" + "برنامه‌ها";
+                                    color: Pal.text;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Flickable {
+                                vertical-stretch: 1;
+                                content-height: root.blocked-apps.length * 36px;
+                                VerticalLayout {
+                                    width: parent.width;
+                                    for app[i] in root.blocked-apps : Rectangle {
+                                        height: 34px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Rectangle {
+                                                width: 26px;
+                                                height: 26px;
+                                                y: 4px;
+                                                border-radius: 13px;
+                                                background: rm.has-hover ? Pal.soft-hi : Pal.soft;
+                                                Path {
+                                                    width: 10px;
+                                                    height: 10px;
+                                                    x: 8px;
+                                                    y: 8px;
+                                                    viewbox-width: 24;
+                                                    viewbox-height: 24;
+                                                    commands: "M4 4 L20 20 M20 4 L4 20";
+                                                    stroke: Pal.lo;
+                                                    stroke-width: 3.4px;
+                                                    stroke-line-cap: round;
+                                                    fill: transparent;
+                                                }
+                                                rm := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.app-remove(i); }
+                                                }
+                                            }
+                                            Text {
+                                                text: app.name;
+                                                color: Pal.text;
+                                                font-size: 12.5px;
+                                                overflow: elide;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    GhostButton {
+                        text: "\u{200F}" + "برگشت";
+                        clicked => { root.view = 3; }
+                    }
+                }
+
+                if root.view == 5 : Page {
+                    Text {
+                        text: "\u{200F}" + "انتخاب برنامه";
+                        font-size: 20px;
+                        font-weight: 700;
+                        color: Pal.text;
+                        horizontal-alignment: center;
+                    }
+                    Rectangle {
+                        height: 42px;
+                        background: Pal.card;
+                        border-width: 1px;
+                        border-color: Pal.line;
+                        border-radius: 14px;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            search := TextInput {
+                                text <=> root.pick-query;
+                                font-size: 13.5px;
+                                color: Pal.text;
+                                vertical-alignment: center;
+                                horizontal-alignment: right;
+                                single-line: true;
+                                edited => { root.pick-filter(self.text); }
+                            }
+                        }
+                        if root.pick-query == "" && !search.has-focus : Text {
+                            text: "\u{200F}" + "جستجوی برنامه…";
+                            color: Pal.dim;
+                            font-size: 13px;
+                            x: parent.width - self.width - 14px;
+                            vertical-alignment: center;
+                            height: parent.height;
+                        }
+                    }
+                    Text {
+                        text: "\u{200F}" + root.pick-note;
+                        color: Pal.mute;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                    }
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-height: root.pick-items.length * 58px;
+                        VerticalLayout {
+                            width: parent.width;
+                            for it[i] in root.pick-items : Rectangle {
+                                height: 54px;
+                                background: Pal.card;
+                                border-width: 1px;
+                                border-color: it.selected ? Pal.acc : Pal.line;
+                                border-radius: 14px;
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 24px;
+                                            height: 24px;
+                                            border-radius: 12px;
+                                            background: it.selected ? Pal.acc : Pal.soft;
+                                            if it.selected : Path {
+                                                width: 14px;
+                                                height: 14px;
+                                                x: 5px;
+                                                y: 5px;
+                                                viewbox-width: 24;
+                                                viewbox-height: 24;
+                                                commands: "M5 12.5 L10 17.5 L19 7";
+                                                stroke: #FFFFFF;
+                                                stroke-width: 3px;
+                                                stroke-line-cap: round;
+                                                stroke-line-join: round;
+                                                fill: transparent;
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 1px;
+                                        Text {
+                                            text: it.name;
+                                            font-size: 13.5px;
+                                            font-weight: 700;
+                                            color: Pal.text;
+                                            overflow: elide;
+                                            horizontal-alignment: right;
+                                        }
+                                        Text {
+                                            text: it.path;
+                                            font-size: 10.5px;
+                                            color: Pal.dim;
+                                            overflow: elide;
+                                            horizontal-alignment: right;
+                                        }
+                                    }
+                                }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.pick-toggle(i); }
+                                }
+                            }
+                        }
+                    }
+                    GhostButton {
+                        text: "\u{200F}" + "تموم شد";
                         clicked => { root.view = 4; }
                     }
                 }
-                Rectangle { vertical-stretch: 1; }
-                GhostButton {
-                    text: "\u{200F}" + "برگشت";
-                    clicked => {
-                        root.view = root.prev-view;
-                        root.back-clicked();
-                    }
-                }
             }
 
-            if root.view == 4 : VerticalLayout {
-                padding-top: 6px;
-                spacing: 9px;
-                Text {
-                    text: "Split tunneling";
-                    font-size: 20px;
-                    font-weight: 700;
-                    color: Pal.text;
-                    horizontal-alignment: center;
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    alignment: center;
-                    Chip { text: "مسدود"; selected: root.split-mode == 3; clicked => { root.split-mode-selected(3); } }
-                    Chip { text: "به جز این‌ها"; selected: root.split-mode == 2; clicked => { root.split-mode-selected(2); } }
-                    Chip { text: "فقط این‌ها"; selected: root.split-mode == 1; clicked => { root.split-mode-selected(1); } }
-                    Chip { text: "همه"; selected: root.split-mode == 0; clicked => { root.split-mode-selected(0); } }
-                }
-                Text {
-                    text: "\u{200F}" + root.split-desc;
-                    color: Pal.mute;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                    horizontal-alignment: right;
-                }
-                Rectangle {
-                    vertical-stretch: 1;
-                    min-height: 120px;
-                    opacity: root.split-mode == 0 ? 0.5 : 1.0;
-                    background: Pal.card;
-                    border-width: 1px;
-                    border-color: Pal.line;
-                    border-radius: 16px;
-                    VerticalLayout {
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        padding-top: 12px;
-                        padding-bottom: 8px;
-                        spacing: 6px;
-                        HorizontalLayout {
-                            HorizontalLayout {
-                                spacing: 6px;
-                                SoftButton {
-                                    text: "\u{200F}" + "افزودن";
-                                    clicked => {
-                                        root.view = 5;
-                                        root.pick-open();
-                                    }
-                                }
-                                SoftButton {
-                                    text: "\u{200F}" + "فایل…";
-                                    enabled: !root.apps-busy;
-                                    clicked => { root.app-add(); }
-                                }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                            Text {
-                                text: "\u{200F}" + "برنامه‌ها";
-                                color: Pal.text;
-                                font-size: 14px;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                            }
-                        }
-                        Flickable {
-                            vertical-stretch: 1;
-                            content-height: root.blocked-apps.length * 36px;
-                            VerticalLayout {
-                                width: parent.width;
-                                for app[i] in root.blocked-apps : Rectangle {
-                                    height: 34px;
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        Rectangle {
-                                            width: 26px;
-                                            height: 26px;
-                                            y: 4px;
-                                            border-radius: 13px;
-                                            background: rm.has-hover ? Pal.soft-hi : Pal.soft;
-                                            Path {
-                                                width: 10px;
-                                                height: 10px;
-                                                x: 8px;
-                                                y: 8px;
-                                                viewbox-width: 24;
-                                                viewbox-height: 24;
-                                                commands: "M4 4 L20 20 M20 4 L4 20";
-                                                stroke: Pal.lo;
-                                                stroke-width: 3.4px;
-                                                stroke-line-cap: round;
-                                                fill: transparent;
-                                            }
-                                            rm := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { root.app-remove(i); }
-                                            }
-                                        }
-                                        Text {
-                                            text: app.name;
-                                            color: Pal.text;
-                                            font-size: 12.5px;
-                                            overflow: elide;
-                                            horizontal-alignment: right;
-                                            vertical-alignment: center;
-                                            horizontal-stretch: 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                GhostButton {
-                    text: "\u{200F}" + "برگشت";
-                    clicked => { root.view = 3; }
-                }
-            }
 
-            if root.view == 5 : VerticalLayout {
-                padding-top: 6px;
-                spacing: 8px;
-                Text {
-                    text: "\u{200F}" + "انتخاب برنامه";
-                    font-size: 20px;
-                    font-weight: 700;
-                    color: Pal.text;
-                    horizontal-alignment: center;
-                }
-                Rectangle {
-                    height: 42px;
-                    background: Pal.card;
-                    border-width: 1px;
-                    border-color: Pal.line;
-                    border-radius: 14px;
-                    HorizontalLayout {
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        search := TextInput {
-                            text <=> root.pick-query;
-                            font-size: 13.5px;
-                            color: Pal.text;
-                            vertical-alignment: center;
-                            horizontal-alignment: right;
-                            single-line: true;
-                            edited => { root.pick-filter(self.text); }
-                        }
-                    }
-                    if root.pick-query == "" && !search.has-focus : Text {
-                        text: "\u{200F}" + "جستجوی برنامه…";
-                        color: Pal.dim;
-                        font-size: 13px;
-                        x: parent.width - self.width - 14px;
-                        vertical-alignment: center;
-                        height: parent.height;
-                    }
-                }
-                Text {
-                    text: "\u{200F}" + root.pick-note;
-                    color: Pal.mute;
-                    font-size: 12px;
-                    horizontal-alignment: center;
-                }
-                Flickable {
-                    vertical-stretch: 1;
-                    content-height: root.pick-items.length * 58px;
-                    VerticalLayout {
-                        width: parent.width;
-                        for it[i] in root.pick-items : Rectangle {
-                            height: 54px;
-                            background: Pal.card;
-                            border-width: 1px;
-                            border-color: it.selected ? Pal.acc : Pal.line;
-                            border-radius: 14px;
-                            HorizontalLayout {
-                                padding-left: 14px;
-                                padding-right: 14px;
-                                spacing: 10px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Rectangle {
-                                        width: 24px;
-                                        height: 24px;
-                                        border-radius: 12px;
-                                        background: it.selected ? Pal.acc : Pal.soft;
-                                        if it.selected : Path {
-                                            width: 14px;
-                                            height: 14px;
-                                            x: 5px;
-                                            y: 5px;
-                                            viewbox-width: 24;
-                                            viewbox-height: 24;
-                                            commands: "M5 12.5 L10 17.5 L19 7";
-                                            stroke: #FFFFFF;
-                                            stroke-width: 3px;
-                                            stroke-line-cap: round;
-                                            stroke-line-join: round;
-                                            fill: transparent;
-                                        }
-                                    }
-                                }
-                                VerticalLayout {
-                                    horizontal-stretch: 1;
-                                    alignment: center;
-                                    spacing: 1px;
-                                    Text {
-                                        text: it.name;
-                                        font-size: 13.5px;
-                                        font-weight: 700;
-                                        color: Pal.text;
-                                        overflow: elide;
-                                        horizontal-alignment: right;
-                                    }
-                                    Text {
-                                        text: it.path;
-                                        font-size: 10.5px;
-                                        color: Pal.dim;
-                                        overflow: elide;
-                                        horizontal-alignment: right;
-                                    }
-                                }
-                            }
-                            TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.pick-toggle(i); }
-                            }
-                        }
-                    }
-                }
-                GhostButton {
-                    text: "\u{200F}" + "تموم شد";
-                    clicked => { root.view = 4; }
+            if root.error-text != "" && root.view != 0 : VerticalLayout {
+                padding-top: 10px;
+                Note {
+                    text: root.error-text;
+                    info: root.error-info;
                 }
             }
-        }
-
-        // ---- phone card
-        if root.view == 0 : Rectangle {
-            height: root.devices.length > 1 ? 108px : 64px;
-            background: Pal.card;
-            border-width: 1px;
-            border-color: Pal.line;
-            border-radius: 18px;
-            VerticalLayout {
-                HorizontalLayout {
-                    height: 64px;
-                    padding-left: 16px;
-                    padding-right: 16px;
-                    spacing: 13px;
-                    Text {
-                        text: root.phone-text;
-                        color: Pal.mute;
-                        font-size: 12px;
-                        horizontal-alignment: left;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                    Text {
-                        text: "\u{200F}" + "گوشی";
-                        color: Pal.text;
-                        font-size: 14px;
-                        font-weight: 700;
-                        vertical-alignment: center;
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        Rectangle {
-                            width: 10px;
-                            height: 10px;
-                            border-radius: 5px;
-                            background: root.dev-ok ? Pal.acc : Pal.dot-off;
-                        }
-                    }
-                }
-                if root.devices.length > 1 : HorizontalLayout {
-                    height: 38px;
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    spacing: 6px;
-                    alignment: end;
-                    for d[i] in root.devices : Chip {
-                        text: d.name;
-                        selected: d.selected;
-                        enabled: !root.connected && !root.busy;
-                        clicked => { root.device-selected(i); }
-                    }
-                }
-            }
-        }
-
-        // ---- error / info note
-        if root.error-text != "" : VerticalLayout {
-            padding-top: 12px;
-            Rectangle {
-                background: root.error-info ? Pal.card : Pal.err-bg;
-                border-width: 1px;
-                border-color: root.error-info ? Pal.line : Pal.err-line;
-                border-radius: 14px;
-                HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
-                    padding-top: 10px;
-                    padding-bottom: 10px;
-                    Text {
-                        text: "\u{200F}" + root.error-text;
-                        wrap: word-wrap;
-                        font-size: 13px;
-                        color: root.error-info ? Pal.info-text : Pal.err-text;
-                        horizontal-alignment: right;
-                    }
-                }
-            }
-        }
-
-        if root.view < 2 : HorizontalLayout {
-            padding-top: 8px;
-            alignment: center;
-            spacing: 6px;
-            LinkText {
-                text: "تشخیص مشکل";
-                clicked => {
-                    root.prev-view = root.view;
-                    root.view = 2;
-                    root.open-diag();
-                }
-            }
-            Text {
-                text: "·";
-                color: Pal.dim;
-                vertical-alignment: center;
-            }
-            LinkText {
-                text: "تنظیمات";
-                clicked => {
-                    root.prev-view = root.view;
-                    root.view = 3;
-                    root.open-settings();
-                }
-            }
-        }
-        if root.view < 2 : Text {
-            text: "\u{200F}" + "USB debugging روشن باشه";
-            color: Pal.dim;
-            font-size: 11px;
-            horizontal-alignment: center;
         }
     }
 

@@ -1080,6 +1080,7 @@ fn show_gate(ui: &MainWindow, kind: &str) {
         ui.set_gate_kind(kind.into());
     }
     ui.set_view(1);
+    ui.set_base_view(1);
 }
 
 fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
@@ -1108,6 +1109,10 @@ fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
         }
         show_msg(ui, &msg, true);
     }
+
+    // which main screen "home" in the sidebar leads to
+    let ready = s.connected || (s.device_state == "ready" && s.app_installed);
+    ui.set_base_view(if ready { 0 } else { 1 });
 
     // the diagnostics / settings screens must not be pulled away by the background check
     let on_main = ui.get_view() < 2;
