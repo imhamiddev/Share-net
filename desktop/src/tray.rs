@@ -106,4 +106,4 @@ mod imp {
     }
 }
 
-pub use imp::{create, Tray};
+pub use imp::create;

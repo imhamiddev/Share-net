@@ -1573,15 +1573,15 @@ fn main() {
             std::thread::spawn(move || {
                 let res = install_phone_app();
                 let weak2 = weak.clone();
-                let sh2 = sh.clone();
+                let sh_ui = sh.clone();
                 let _ = weak.upgrade_in_event_loop(move |ui| {
-                    set_busy(&sh2, &ui, false, "");
+                    set_busy(&sh_ui, &ui, false, "");
                     match res {
                         Ok(()) => ui.set_diag_note("اپ گوشی نصب و به‌روز شد؛ دوباره چک می‌کنم…".into()),
                         Err(e) => ui.set_diag_note(e.into()),
                     }
                 });
-                start_diag(weak2, sh2);
+                start_diag(weak2, sh);
             });
         }
     });

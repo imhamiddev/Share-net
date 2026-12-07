@@ -881,7 +881,7 @@ export component MainWindow inherits Window {
                 }
                 Flickable {
                     vertical-stretch: 1;
-                    viewport-height: root.diag-height;
+                    content-height: root.diag-height;
                     VerticalLayout {
                         width: parent.width;
                         spacing: 8px;
@@ -1073,7 +1073,7 @@ export component MainWindow inherits Window {
                         }
                         Flickable {
                             vertical-stretch: 1;
-                            viewport-height: root.blocked-apps.length * 36px;
+                            content-height: root.blocked-apps.length * 36px;
                             VerticalLayout {
                                 width: parent.width;
                                 for app[i] in root.blocked-apps : Rectangle {
