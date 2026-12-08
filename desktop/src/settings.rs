@@ -19,6 +19,8 @@ pub struct Settings {
     /// 0 = everything through the phone, 1 = only the listed programs through the phone,
     /// 2 = everything except the listed programs, 3 = the listed programs get no internet at all
     pub split_mode: u8,
+    /// which way the list works when split tunneling is on: 1 = only these, 2 = all except these
+    pub split_pref: u8,
 }
 
 impl Default for Settings {
@@ -30,6 +32,7 @@ impl Default for Settings {
             used_bytes: 0,
             blocked_apps: Vec::new(),
             split_mode: 0,
+            split_pref: 1,
         }
     }
 }
@@ -44,10 +47,18 @@ fn file() -> Option<PathBuf> {
 }
 
 pub fn load() -> Settings {
-    file()
+    let mut s: Settings = file()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // the old "block these programs" mode is gone from the UI
+    if s.split_mode == 3 {
+        s.split_mode = 0;
+    }
+    if s.split_pref != 1 && s.split_pref != 2 {
+        s.split_pref = if s.split_mode == 2 { 2 } else { 1 };
+    }
+    s
 }
 
 pub fn save(s: &Settings) {

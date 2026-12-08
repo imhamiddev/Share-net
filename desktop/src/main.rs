@@ -2,6 +2,7 @@
 
 slint::include_modules!();
 
+mod lnk;
 mod relay;
 mod settings;
 mod singbox;
@@ -19,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak};
 
 use settings::Settings;
 
@@ -68,6 +69,9 @@ struct Shared {
     /// every program offered by the picker (name, path), and the part currently shown
     pick_all: Mutex<Vec<(String, String)>>,
     pick_shown: Mutex<Vec<(String, String)>>,
+    /// program icons already extracted: lowercase path -> (width, height, RGBA pixels)
+    icons: Mutex<std::collections::HashMap<String, (u32, u32, Vec<u8>)>>,
+    pick_busy: AtomicBool,
 }
 
 #[derive(Default)]
@@ -982,8 +986,9 @@ fn file_name(p: &str) -> String {
 fn sync_settings_ui(ui: &MainWindow, s: &Settings) {
     ui.set_kill_switch(s.kill_switch);
     ui.set_udp_on(s.udp);
-    ui.set_split_mode(s.split_mode as i32);
-    ui.set_split_desc(settings::split_mode_desc(s.split_mode).into());
+    ui.set_split_on(s.split_mode == 1 || s.split_mode == 2);
+    ui.set_split_mode(s.split_pref as i32);
+    ui.set_split_desc(settings::split_mode_desc(if s.split_mode == 0 { 0 } else { s.split_pref }).into());
     ui.set_split_mode_text(settings::split_mode_text(s.split_mode).into());
     ui.set_cap_text(settings::cap_label(s.cap_mb).into());
     ui.set_usage_text(usage_label(s).into());
@@ -1201,32 +1206,186 @@ fn pick_programs() -> Vec<String> {
     Vec::new()
 }
 
-/// Programs worth offering in the picker: what is running now plus what the Start menu knows about.
-fn list_programs() -> Vec<String> {
+fn env_dir(var: &str, rest: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os(var)?).join(rest))
+}
+
+/// Every .lnk below `dir` (a few levels deep is plenty for the Start menu).
+fn collect_lnks(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if depth < 4 {
+                collect_lnks(&p, depth + 1, out);
+            }
+        } else if p
+            .extension()
+            .map(|x| x.to_string_lossy().eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false)
+        {
+            out.push(p);
+        }
+    }
+}
+
+/// `reg query` output -> the .exe paths found in its values.
+fn exes_from_reg(args: &[&str]) -> Vec<String> {
+    let mut c = Command::new("reg");
+    hide(&mut c);
+    c.arg("query").args(args).stdin(Stdio::null());
+    let Ok(o) = c.output() else { return Vec::new() };
+    let text = String::from_utf8_lossy(&o.stdout);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(pos) = line.find("REG_SZ").or_else(|| line.find("REG_EXPAND_SZ")) else { continue };
+        let tail = &line[pos..];
+        let val = tail.splitn(2, char::is_whitespace).nth(1).unwrap_or("").trim();
+        let mut v = val.trim_matches('"').to_string();
+        if let Some(i) = v.to_lowercase().find(".exe") {
+            v.truncate(i + 4);
+        } else {
+            continue;
+        }
+        let v = v.trim_matches('"').to_string();
+        if !v.contains('%') && v.len() > 6 {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// Installed programs, found without starting PowerShell: Start-menu / Desktop shortcuts and the
+/// registry lists Windows keeps (App Paths and the uninstall entries' icons). Takes a few 100 ms.
+fn installed_programs() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut out: Vec<String> = Vec::new();
+        let mut lnks = Vec::new();
+        for (var, rest) in [
+            ("ProgramData", r"Microsoft\Windows\Start Menu\Programs"),
+            ("APPDATA", r"Microsoft\Windows\Start Menu\Programs"),
+            ("PUBLIC", "Desktop"),
+            ("USERPROFILE", "Desktop"),
+        ] {
+            if let Some(d) = env_dir(var, rest) {
+                collect_lnks(&d, 0, &mut lnks);
+            }
+        }
+        for l in lnks {
+            out.extend(lnk::targets(&l));
+        }
+        // the registry queries are slowish: run them side by side
+        let jobs: Vec<std::thread::JoinHandle<Vec<String>>> = vec![
+            std::thread::spawn(|| exes_from_reg(&[r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths", "/s", "/ve"])),
+            std::thread::spawn(|| exes_from_reg(&[r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths", "/s", "/ve"])),
+            std::thread::spawn(|| exes_from_reg(&[r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", "/s", "/v", "DisplayIcon"])),
+            std::thread::spawn(|| exes_from_reg(&[r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall", "/s", "/v", "DisplayIcon"])),
+            std::thread::spawn(|| exes_from_reg(&[r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", "/s", "/v", "DisplayIcon"])),
+        ];
+        for j in jobs {
+            if let Ok(v) = j.join() {
+                out.extend(v);
+            }
+        }
+        out.retain(|p| p.to_lowercase().ends_with(".exe") && Path::new(p).exists());
+        return out;
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+/// Programs that are running right now (the part that needs PowerShell).
+fn running_programs() -> Vec<String> {
     #[cfg(windows)]
     {
         let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-            $p = @(); \
-            $p += Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path } | ForEach-Object { $_.Path }; \
-            $sh = New-Object -ComObject WScript.Shell; \
-            $dirs = @(\"$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\", \"$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs\"); \
-            foreach ($d in $dirs) { Get-ChildItem $d -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object { try { $t = $sh.CreateShortcut($_.FullName).TargetPath; if ($t) { $p += $t } } catch {} } }; \
-            $p | Where-Object { $_ -like '*.exe' } | Sort-Object -Unique";
+            Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path } | ForEach-Object { $_.Path } | Sort-Object -Unique";
         let mut c = Command::new("powershell");
         hide(&mut c);
-        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
             .stdin(Stdio::null());
         return match c.output() {
             Ok(o) => String::from_utf8_lossy(&o.stdout)
                 .lines()
                 .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
+                .filter(|l| l.to_lowercase().ends_with(".exe"))
                 .collect(),
             Err(_) => Vec::new(),
         };
     }
     #[cfg(not(windows))]
     Vec::new()
+}
+
+fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let data = &buf[..info.buffer_size()];
+    match (info.color_type, info.bit_depth) {
+        (png::ColorType::Rgba, png::BitDepth::Eight) => Some((info.width, info.height, data.to_vec())),
+        (png::ColorType::Rgb, png::BitDepth::Eight) => {
+            let mut v = Vec::with_capacity(data.len() / 3 * 4);
+            for px in data.chunks_exact(3) {
+                v.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            Some((info.width, info.height, v))
+        }
+        _ => None,
+    }
+}
+
+/// Pull the icons out of the given programs (one PowerShell run for all of them).
+fn extract_icons(paths: &[String]) -> Vec<(String, (u32, u32, Vec<u8>))> {
+    #[cfg(windows)]
+    {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let tmp = std::env::temp_dir();
+        let list = tmp.join("sharenet-icons-in.txt");
+        let out_dir = tmp.join("sharenet-icons");
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::create_dir_all(&out_dir);
+        if std::fs::write(&list, paths.join("\n")).is_err() {
+            return Vec::new();
+        }
+        let script = format!(
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             Add-Type -AssemblyName System.Drawing; \
+             $i = 0; \
+             Get-Content -LiteralPath '{list}' -Encoding UTF8 | ForEach-Object {{ \
+               $n = $i; $i++; \
+               try {{ $ic = [System.Drawing.Icon]::ExtractAssociatedIcon($_); \
+                     if ($ic) {{ $b = $ic.ToBitmap(); $b.Save('{out}\\' + $n + '.png', [System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose(); $ic.Dispose() }} }} catch {{}} }}",
+            list = list.display().to_string().replace('\'', "''"),
+            out = out_dir.display().to_string().replace('\'', "''"),
+        );
+        let mut c = Command::new("powershell");
+        hide(&mut c);
+        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .stdin(Stdio::null());
+        let _ = c.output();
+        let mut res = Vec::new();
+        for (i, p) in paths.iter().enumerate() {
+            if let Ok(bytes) = std::fs::read(out_dir.join(format!("{i}.png"))) {
+                if let Some(img) = decode_png(&bytes) {
+                    res.push((p.to_lowercase(), img));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_file(&list);
+        return res;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+        Vec::new()
+    }
 }
 
 /// (display name, path) pairs for the picker: no system folders, no ShareNet's own tools, no uninstallers.
@@ -1242,6 +1401,7 @@ fn picker_entries(paths: Vec<String>, keep: &[String]) -> Vec<(String, String)> 
         if !already_chosen
             && (low.starts_with("c:\\windows\\")
                 || fl.contains("unins")
+                || fl.contains("setup")
                 || skip_names.contains(&fl.as_str()))
         {
             continue;
@@ -1256,11 +1416,12 @@ fn picker_entries(paths: Vec<String>, keep: &[String]) -> Vec<(String, String)> 
     out
 }
 
-/// Show the picker list, filtered by the search box, with the chosen programs ticked.
+/// Fill the picker list (search filter applied, chosen programs first, icons where we have them).
 fn rebuild_pick(ui: &MainWindow, sh: &Shared) {
     let q = ui.get_pick_query().to_string().to_lowercase();
     let chosen = sh.st.settings.lock().unwrap().blocked_apps.clone();
-    let shown: Vec<(String, String)> = sh
+    let is_chosen = |p: &str| chosen.iter().any(|c| c.eq_ignore_ascii_case(p));
+    let mut shown: Vec<(String, String)> = sh
         .pick_all
         .lock()
         .unwrap()
@@ -1268,17 +1429,92 @@ fn rebuild_pick(ui: &MainWindow, sh: &Shared) {
         .filter(|(n, p)| q.is_empty() || n.to_lowercase().contains(&q) || p.to_lowercase().contains(&q))
         .cloned()
         .collect();
+    shown.sort_by_key(|(_, p)| !is_chosen(p)); // stable: chosen first, then A-Z
+    let icons = sh.icons.lock().unwrap();
     let items: Vec<PickItem> = shown
         .iter()
-        .map(|(n, p)| PickItem {
-            name: n.clone().into(),
-            path: p.clone().into(),
-            selected: chosen.iter().any(|c| c.eq_ignore_ascii_case(p)),
+        .map(|(n, p)| {
+            let icon = icons.get(&p.to_lowercase()).map(|(w, h, px)| {
+                Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(px, *w, *h))
+            });
+            PickItem {
+                name: n.clone().into(),
+                path: p.clone().into(),
+                selected: is_chosen(p),
+                has_icon: icon.is_some(),
+                icon: icon.unwrap_or_default(),
+                letter: n.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into(),
+            }
         })
         .collect();
+    drop(icons);
     ui.set_pick_note(format!("{} برنامه", items.len()).into());
-    ui.set_pick_items(ModelRc::new(VecModel::from(items)));
+    let model = ui.get_pick_items();
+    match model.as_any().downcast_ref::<VecModel<PickItem>>() {
+        Some(vm) => vm.set_vec(items),
+        None => ui.set_pick_items(ModelRc::new(VecModel::from(items))),
+    }
     *sh.pick_shown.lock().unwrap() = shown;
+}
+
+/// Open the programs page: the list shows up at once from what we already know, then fills in.
+fn start_pick_load(weak: Weak<MainWindow>, sh: Arc<Shared>) {
+    if sh.pick_busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _ = weak.upgrade_in_event_loop({
+        let sh = sh.clone();
+        move |ui| {
+            ui.set_pick_loading(true);
+            if sh.pick_all.lock().unwrap().is_empty() {
+                ui.set_pick_note("دارم برنامه‌ها رو می‌خونم…".into());
+            }
+            rebuild_pick(&ui, &sh);
+        }
+    });
+    std::thread::spawn(move || {
+        let keep = sh.st.settings.lock().unwrap().blocked_apps.clone();
+        let refresh = |sh: &Arc<Shared>| {
+            let sh2 = sh.clone();
+            let _ = weak.upgrade_in_event_loop(move |ui| rebuild_pick(&ui, &sh2));
+        };
+
+        // 1) installed programs: quick
+        let installed = installed_programs();
+        *sh.pick_all.lock().unwrap() = picker_entries(installed.clone(), &keep);
+        refresh(&sh);
+
+        // 2) what is running right now
+        let mut all = installed;
+        all.extend(running_programs());
+        *sh.pick_all.lock().unwrap() = picker_entries(all, &keep);
+        refresh(&sh);
+
+        // 3) icons, for the programs that do not have one yet
+        let missing: Vec<String> = {
+            let icons = sh.icons.lock().unwrap();
+            sh.pick_all
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, p)| !icons.contains_key(&p.to_lowercase()))
+                .map(|(_, p)| p.clone())
+                .collect()
+        };
+        let got = extract_icons(&missing);
+        {
+            let mut icons = sh.icons.lock().unwrap();
+            for (k, v) in got {
+                icons.insert(k, v);
+            }
+        }
+        sh.pick_busy.store(false, Ordering::SeqCst);
+        let sh2 = sh.clone();
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            ui.set_pick_loading(false);
+            rebuild_pick(&ui, &sh2);
+        });
+    });
 }
 
 /// Re-read the public IP (and country) through the phone and show it.
@@ -1442,11 +1678,14 @@ fn main() {
         last_report: Mutex::new(String::new()),
         pick_all: Mutex::new(Vec::new()),
         pick_shown: Mutex::new(Vec::new()),
+        icons: Mutex::new(std::collections::HashMap::new()),
+        pick_busy: AtomicBool::new(false),
     });
 
     let ui = MainWindow::new().expect("could not create the window");
     ui.set_dark(initial_dark());
     ui.set_kill_active(killed_at_start);
+    ui.set_pick_items(ModelRc::new(VecModel::from(Vec::<PickItem>::new())));
     sync_settings_ui(&ui, &cfg);
     ui.on_theme_toggled({
         let weak = ui.as_weak();
@@ -1849,12 +2088,29 @@ fn main() {
             sync_settings_ui(&weak.unwrap(), &snap);
         }
     });
+    ui.on_split_toggled({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |on| {
+            let snap = update_settings(&sh, |s| s.split_mode = if on { s.split_pref } else { 0 });
+            let ui = weak.unwrap();
+            sync_settings_ui(&ui, &snap);
+            if ui.get_connected() {
+                show_msg(&ui, "تغییر از اتصال بعدی اعمال می‌شه", true);
+            }
+        }
+    });
     ui.on_split_mode_selected({
         let weak = ui.as_weak();
         let sh = sh.clone();
         move |m| {
-            let m = (m.clamp(0, 3)) as u8;
-            let snap = update_settings(&sh, |s| s.split_mode = m);
+            let m = if m == 2 { 2u8 } else { 1u8 };
+            let snap = update_settings(&sh, |s| {
+                s.split_pref = m;
+                if s.split_mode != 0 {
+                    s.split_mode = m;
+                }
+            });
             let ui = weak.unwrap();
             sync_settings_ui(&ui, &snap);
             if ui.get_connected() {
@@ -1878,8 +2134,19 @@ fn main() {
             ui.set_apps_busy(true);
             let weak = weak.clone();
             let sh = sh.clone();
+            let sh3 = sh.clone();
             std::thread::spawn(move || {
                 let picked = pick_programs();
+                {
+                    // programs picked by hand join the list too
+                    let mut all = sh.pick_all.lock().unwrap();
+                    for p in &picked {
+                        if !all.iter().any(|(_, x)| x.eq_ignore_ascii_case(p)) {
+                            all.push((file_name(p).trim_end_matches(".exe").to_string(), p.clone()));
+                        }
+                    }
+                    all.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+                }
                 let snap = update_settings(&sh, |s| {
                     for p in picked {
                         if !s.blocked_apps.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
@@ -1898,6 +2165,7 @@ fn main() {
                         }
                     }
                     sync_settings_ui(&ui, &snap);
+                    rebuild_pick(&ui, &sh3);
                 });
             });
         }
@@ -1905,20 +2173,7 @@ fn main() {
     ui.on_pick_open({
         let weak = ui.as_weak();
         let sh = sh.clone();
-        move || {
-            let ui = weak.unwrap();
-            ui.set_pick_query("".into());
-            ui.set_pick_note("دارم برنامه‌ها رو می‌خونم…".into());
-            ui.set_pick_items(ModelRc::new(VecModel::from(Vec::<PickItem>::new())));
-            let weak = weak.clone();
-            let sh = sh.clone();
-            std::thread::spawn(move || {
-                let keep = sh.st.settings.lock().unwrap().blocked_apps.clone();
-                let entries = picker_entries(list_programs(), &keep);
-                *sh.pick_all.lock().unwrap() = entries;
-                let _ = weak.upgrade_in_event_loop(move |ui| rebuild_pick(&ui, &sh));
-            });
-        }
+        move || start_pick_load(weak.clone(), sh.clone())
     });
     ui.on_pick_filter({
         let weak = ui.as_weak();
@@ -1938,17 +2193,17 @@ fn main() {
                 }
             });
             let ui = weak.unwrap();
-            sync_settings_ui(&ui, &snap);
-            rebuild_pick(&ui, &sh);
-            if ui.get_connected() {
-                if snap.split_mode == 3 {
-                    let apps = snap.blocked_apps.clone();
-                    std::thread::spawn(move || {
-                        winfw::block_apps(&apps);
-                    });
-                } else if snap.split_mode != 0 {
-                    show_msg(&ui, "تغییر لیست از اتصال بعدی اعمال می‌شه", true);
+            // flip only this row, so its tick animates and the list does not jump
+            let model = ui.get_pick_items();
+            if let Some(vm) = model.as_any().downcast_ref::<VecModel<PickItem>>() {
+                if let Some(mut row) = vm.row_data(i as usize) {
+                    row.selected = !row.selected;
+                    vm.set_row_data(i as usize, row);
                 }
+            }
+            sync_settings_ui(&ui, &snap);
+            if ui.get_connected() && snap.split_mode != 0 {
+                show_msg(&ui, "تغییر لیست از اتصال بعدی اعمال می‌شه", true);
             }
         }
     });

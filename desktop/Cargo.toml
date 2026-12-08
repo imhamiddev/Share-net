@@ -9,6 +9,8 @@ slint = { version = "1", default-features = false, features = ["std", "backend-w
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = "2"
+# decodes the program icons we extract
+png = "0.17"
 
 [target.'cfg(windows)'.dependencies]
 # system tray icon (the window can hide there while the connection stays up)

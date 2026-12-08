@@ -98,7 +98,7 @@ component SoftButton inherits Rectangle {
 export struct DiagItem { state: int, title: string, hint: string }
 export struct DeviceItem { name: string, selected: bool }
 export struct AppItem { name: string, path: string }
-export struct PickItem { name: string, path: string, selected: bool }
+export struct PickItem { name: string, path: string, selected: bool, icon: image, has-icon: bool, letter: string }
 
 component Chip inherits Rectangle {
     in property <string> text;
@@ -196,6 +196,10 @@ component ToggleCard inherits Rectangle {
 component StatCard inherits Rectangle {
     in property <string> label;
     in property <string> value;
+    property <float> appear: 0;
+    opacity: root.appear;
+    animate appear { duration: 240ms; easing: ease-out; }
+    init => { root.appear = 1; }
     height: 54px;
     preferred-width: 88px;
     horizontal-stretch: 1;
@@ -226,6 +230,10 @@ component DiagRow inherits Rectangle {
     in property <int> state;
     in property <string> title;
     in property <string> hint;
+    property <float> appear: 0;
+    opacity: root.appear;
+    animate appear { duration: 240ms; easing: ease-out; }
+    init => { root.appear = 1; }
     height: root.hint == "" ? 48px : 96px;
     background: Pal.card;
     border-width: 1px;
@@ -381,6 +389,7 @@ component Orb inherits Rectangle {
         viewbox-height: 24;
         commands: "M12 2.8 L12 11.2 M6.3 6.3 A8 8 0 1 0 17.7 6.3";
         stroke: root.on ? #FFFFFF : Pal.acc; // the power icon is orange when off
+        animate stroke { duration: 350ms; }
         stroke-width: 6.4px;
         stroke-line-cap: round;
         fill: transparent;
@@ -413,6 +422,50 @@ component Orb inherits Rectangle {
     }
 }
 
+component Segment inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 40px;
+    horizontal-stretch: 1;
+    border-radius: 13px;
+    background: root.selected ? Pal.acc : (ta.has-hover ? Pal.soft-hi : Pal.soft);
+    animate background { duration: 160ms; }
+    opacity: root.enabled ? 1.0 : 0.5;
+    animate opacity { duration: 160ms; }
+    Text {
+        text: root.text;
+        color: root.selected ? #FFFFFF : Pal.lo;
+        font-size: 13.5px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        animate color { duration: 160ms; }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Spinner inherits Path {
+    property <float> t: animation-tick() / 0.9s;
+    property <angle> a0: (t * 360) * 1deg;
+    property <angle> a1: a0 + 270deg;
+    width: 16px;
+    height: 16px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M " + (12 + 9 * Math.cos(a0)) + " " + (12 + 9 * Math.sin(a0))
+        + " A 9 9 0 1 1 " + (12 + 9 * Math.cos(a1)) + " " + (12 + 9 * Math.sin(a1));
+    stroke: Pal.acc;
+    stroke-width: 2.8px;
+    stroke-line-cap: round;
+    fill: transparent;
+}
+
 component Page inherits HorizontalLayout {
     alignment: center;
     VerticalLayout {
@@ -427,6 +480,10 @@ component Page inherits HorizontalLayout {
 component Note inherits Rectangle {
     in property <string> text;
     in property <bool> info;
+    property <float> appear: 0;
+    opacity: root.appear;
+    animate appear { duration: 240ms; easing: ease-out; }
+    init => { root.appear = 1; }
     background: root.info ? Pal.card : Pal.err-bg;
     border-width: 1px;
     border-color: root.info ? Pal.line : Pal.err-line;
@@ -518,6 +575,21 @@ export component MainWindow inherits Window {
     in-out property <string> recheck-text: "یه بار دیگه چک کن";
     in-out property <string> install-text: "نصب روی گوشی";
 
+    changed view => {
+        if (root.view != root.shown) {
+            root.pa = 0;
+            fade-timer.running = true;
+        }
+    }
+    fade-timer := Timer {
+        interval: 130ms;
+        running: false;
+        triggered => {
+            fade-timer.running = false;
+            root.shown = root.view;
+            root.pa = 1;
+        }
+    }
     in-out property <int> prev-view: 0;
     in-out property <int> base-view: 0;
     in-out property <string> ip-country: "";
@@ -541,7 +613,12 @@ export component MainWindow inherits Window {
     in-out property <[PickItem]> pick-items: [];
     in-out property <string> pick-query: "";
     in-out property <string> pick-note: "";
-    in-out property <int> split-mode: 0;
+    in-out property <int> split-mode: 1;
+    in-out property <bool> split-on: false;
+    in-out property <bool> pick-loading: false;
+    // page transitions: the old page fades out, then the new one fades in
+    property <int> shown: 0;
+    property <float> pa: 1;
     in-out property <string> split-desc: "";
     in-out property <string> split-mode-text: "";
 
@@ -584,6 +661,7 @@ export component MainWindow inherits Window {
     callback phone-update-clicked();
     callback split-mode-selected(int);
     callback pick-open();
+    callback split-toggled(bool);
     callback pick-filter(string);
     callback pick-toggle(int);
 
@@ -667,8 +745,11 @@ export component MainWindow inherits Window {
                 NavItem {
                     icon: "M4 4 H10 V10 H4 Z M14 4 H20 V10 H14 Z M4 14 H10 V20 H4 Z M14 14 H20 V20 H14 Z";
                     label: "برنامه‌ها";
-                    active: root.view == 4 || root.view == 5;
-                    clicked => { root.view = 4; }
+                    active: root.view == 4;
+                    clicked => {
+                        root.view = 4;
+                        root.pick-open();
+                    }
                 }
                 NavItem {
                     icon: "M4 7 H20 M4 17 H20 M9 4 V10 M15 14 V20";
@@ -836,8 +917,15 @@ export component MainWindow inherits Window {
             // ---- content
             Rectangle {
                 vertical-stretch: 1;
+                opacity: root.pa;
+                animate opacity { duration: 130ms; easing: ease-in-out; }
+                Rectangle {
+                    y: (1 - root.pa) * 12px;
+                    animate y { duration: 130ms; easing: ease-in-out; }
+                    width: parent.width;
+                    height: parent.height;
 
-                if root.view == 0 : HorizontalLayout {
+                    if root.shown == 0 : HorizontalLayout {
                     spacing: 22px;
                     VerticalLayout {
                         horizontal-stretch: 1;
@@ -984,7 +1072,7 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.view == 1 : Page {
+                    if root.shown == 1 : Page {
                     HorizontalLayout {
                         alignment: center;
                         Rectangle {
@@ -1079,7 +1167,7 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.view == 2 : Page {
+                    if root.shown == 2 : Page {
                     Text {
                         text: "\u{200F}" + "تشخیص مشکل";
                         font-size: 20px;
@@ -1138,7 +1226,7 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.view == 3 : Page {
+                    if root.shown == 3 : Page {
                     Text {
                         text: "\u{200F}" + "تنظیمات";
                         font-size: 20px;
@@ -1154,7 +1242,7 @@ export component MainWindow inherits Window {
                     }
                     ToggleCard {
                         title: "پشتیبانی UDP";
-                        desc: "بازی آنلاین و تماس تصویری هم از گوشی رد بشن (نیاز به آپدیت اپ گوشی)";
+                        desc: "بازی آنلاین و تماس تصویری هم از گوشی رد بشن";
                         on: root.udp-on;
                         toggled(v) => { root.udp-toggled(v); }
                     }
@@ -1249,56 +1337,6 @@ export component MainWindow inherits Window {
                             }
                         }
                     }
-                    Rectangle {
-                        height: 74px;
-                        background: Pal.card;
-                        border-width: 1px;
-                        border-color: Pal.line;
-                        border-radius: 16px;
-                        HorizontalLayout {
-                            padding-left: 16px;
-                            padding-right: 14px;
-                            spacing: 10px;
-                            VerticalLayout {
-                                alignment: center;
-                                Path {
-                                    width: 12px;
-                                    height: 16px;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    commands: "M16 3 L7 12 L16 21";
-                                    stroke: Pal.mute;
-                                    stroke-width: 3px;
-                                    stroke-line-cap: round;
-                                    stroke-line-join: round;
-                                    fill: transparent;
-                                }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                alignment: center;
-                                spacing: 2px;
-                                Text {
-                                    text: "\u{200F}" + "برنامه‌ها (Split tunneling)";
-                                    font-size: 14px;
-                                    font-weight: 700;
-                                    color: Pal.text;
-                                    horizontal-alignment: right;
-                                }
-                                Text {
-                                    text: "\u{200F}" + root.split-mode-text;
-                                    font-size: 11.5px;
-                                    color: Pal.mute;
-                                    wrap: word-wrap;
-                                    horizontal-alignment: right;
-                                }
-                            }
-                        }
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.view = 4; }
-                        }
-                    }
                     Rectangle { vertical-stretch: 1; }
                     GhostButton {
                         text: "\u{200F}" + "برگشت";
@@ -1309,235 +1347,198 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if root.view == 4 : Page {
-                    Text {
-                        text: "Split tunneling";
-                        font-size: 20px;
-                        font-weight: 700;
-                        color: Pal.text;
-                        horizontal-alignment: center;
-                    }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        alignment: center;
-                        Chip { text: "مسدود"; selected: root.split-mode == 3; clicked => { root.split-mode-selected(3); } }
-                        Chip { text: "به جز این‌ها"; selected: root.split-mode == 2; clicked => { root.split-mode-selected(2); } }
-                        Chip { text: "فقط این‌ها"; selected: root.split-mode == 1; clicked => { root.split-mode-selected(1); } }
-                        Chip { text: "همه"; selected: root.split-mode == 0; clicked => { root.split-mode-selected(0); } }
-                    }
-                    Text {
-                        text: "\u{200F}" + root.split-desc;
-                        color: Pal.mute;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                        horizontal-alignment: right;
-                    }
-                    Rectangle {
-                        vertical-stretch: 1;
-                        min-height: 120px;
-                        opacity: root.split-mode == 0 ? 0.5 : 1.0;
-                        background: Pal.card;
-                        border-width: 1px;
-                        border-color: Pal.line;
-                        border-radius: 16px;
-                        VerticalLayout {
-                            padding-left: 14px;
-                            padding-right: 14px;
-                            padding-top: 12px;
-                            padding-bottom: 8px;
-                            spacing: 6px;
-                            HorizontalLayout {
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    SoftButton {
-                                        text: "\u{200F}" + "افزودن";
-                                        clicked => {
-                                            root.view = 5;
-                                            root.pick-open();
-                                        }
-                                    }
-                                    SoftButton {
-                                        text: "\u{200F}" + "فایل…";
-                                        enabled: !root.apps-busy;
-                                        clicked => { root.app-add(); }
-                                    }
-                                }
-                                Rectangle { horizontal-stretch: 1; }
-                                Text {
-                                    text: "\u{200F}" + "برنامه‌ها";
-                                    color: Pal.text;
-                                    font-size: 14px;
-                                    font-weight: 700;
-                                    vertical-alignment: center;
+                    if root.shown == 4 : Page {
+                        HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                alignment: center;
+                                Toggle {
+                                    on: root.split-on;
+                                    toggled(v) => { root.split-toggled(v); }
                                 }
                             }
-                            Flickable {
-                                vertical-stretch: 1;
-                                content-height: root.blocked-apps.length * 36px;
-                                VerticalLayout {
-                                    width: parent.width;
-                                    for app[i] in root.blocked-apps : Rectangle {
-                                        height: 34px;
-                                        HorizontalLayout {
-                                            spacing: 8px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: "Split tunneling";
+                                    font-size: 19px;
+                                    font-weight: 700;
+                                    color: Pal.text;
+                                    horizontal-alignment: right;
+                                }
+                                Text {
+                                    text: "\u{200F}" + root.split-desc;
+                                    font-size: 11.5px;
+                                    color: Pal.mute;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Segment {
+                                text: "به جز این‌ها";
+                                selected: root.split-mode == 2;
+                                enabled: root.split-on;
+                                clicked => { root.split-mode-selected(2); }
+                            }
+                            Segment {
+                                text: "فقط این‌ها";
+                                selected: root.split-mode == 1;
+                                enabled: root.split-on;
+                                clicked => { root.split-mode-selected(1); }
+                            }
+                        }
+                        Rectangle {
+                            height: 42px;
+                            background: Pal.card;
+                            border-width: 1px;
+                            border-color: search.has-focus ? Pal.acc : Pal.line;
+                            animate border-color { duration: 150ms; }
+                            border-radius: 14px;
+                            HorizontalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                search := TextInput {
+                                    text <=> root.pick-query;
+                                    font-size: 13.5px;
+                                    color: Pal.text;
+                                    vertical-alignment: center;
+                                    horizontal-alignment: right;
+                                    single-line: true;
+                                    edited => { root.pick-filter(self.text); }
+                                }
+                            }
+                            if root.pick-query == "" && !search.has-focus : Text {
+                                text: "\u{200F}" + "جستجوی برنامه…";
+                                color: Pal.dim;
+                                font-size: 13px;
+                                x: parent.width - self.width - 14px;
+                                vertical-alignment: center;
+                                height: parent.height;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SoftButton {
+                                width: 120px;
+                                text: "\u{200F}" + "افزودن دستی";
+                                enabled: !root.apps-busy;
+                                clicked => { root.app-add(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if root.pick-loading : Spinner { }
+                            Text {
+                                text: "\u{200F}" + root.pick-note;
+                                color: Pal.mute;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Flickable {
+                            vertical-stretch: 1;
+                            content-height: root.pick-items.length * 58px;
+                            opacity: root.split-on ? 1.0 : 0.5;
+                            animate opacity { duration: 200ms; }
+                            VerticalLayout {
+                                width: parent.width;
+                                for it[i] in root.pick-items : Rectangle {
+                                    height: 54px;
+                                    background: it.selected ? Pal.soft : Pal.card;
+                                    border-width: 1px;
+                                    border-color: it.selected ? Pal.acc : Pal.line;
+                                    border-radius: 14px;
+                                    animate background { duration: 180ms; }
+                                    animate border-color { duration: 180ms; }
+                                    HorizontalLayout {
+                                        padding-left: 14px;
+                                        padding-right: 12px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            alignment: center;
                                             Rectangle {
-                                                width: 26px;
-                                                height: 26px;
-                                                y: 4px;
-                                                border-radius: 13px;
-                                                background: rm.has-hover ? Pal.soft-hi : Pal.soft;
+                                                width: 24px;
+                                                height: 24px;
+                                                border-radius: 12px;
+                                                background: it.selected ? Pal.acc : Pal.off-fill;
+                                                animate background { duration: 180ms; }
                                                 Path {
-                                                    width: 10px;
-                                                    height: 10px;
-                                                    x: 8px;
-                                                    y: 8px;
+                                                    width: 14px;
+                                                    height: 14px;
+                                                    x: 5px;
+                                                    y: 5px;
                                                     viewbox-width: 24;
                                                     viewbox-height: 24;
-                                                    commands: "M4 4 L20 20 M20 4 L4 20";
-                                                    stroke: Pal.lo;
-                                                    stroke-width: 3.4px;
+                                                    commands: "M5 12.5 L10 17.5 L19 7";
+                                                    stroke: #FFFFFF;
+                                                    stroke-width: 3px;
                                                     stroke-line-cap: round;
+                                                    stroke-line-join: round;
                                                     fill: transparent;
+                                                    opacity: it.selected ? 1.0 : 0.0;
+                                                    animate opacity { duration: 180ms; }
                                                 }
-                                                rm := TouchArea {
-                                                    mouse-cursor: pointer;
-                                                    clicked => { root.app-remove(i); }
-                                                }
-                                            }
-                                            Text {
-                                                text: app.name;
-                                                color: Pal.text;
-                                                font-size: 12.5px;
-                                                overflow: elide;
-                                                horizontal-alignment: right;
-                                                vertical-alignment: center;
-                                                horizontal-stretch: 1;
                                             }
                                         }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 1px;
+                                            Text {
+                                                text: it.name;
+                                                font-size: 13.5px;
+                                                font-weight: 700;
+                                                color: Pal.text;
+                                                overflow: elide;
+                                                horizontal-alignment: right;
+                                            }
+                                            Text {
+                                                text: it.path;
+                                                font-size: 10.5px;
+                                                color: Pal.dim;
+                                                overflow: elide;
+                                                horizontal-alignment: right;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 34px;
+                                                height: 34px;
+                                                border-radius: 9px;
+                                                background: it.has-icon ? transparent : Pal.soft;
+                                                if it.has-icon : Image {
+                                                    source: it.icon;
+                                                    width: 30px;
+                                                    height: 30px;
+                                                    x: 2px;
+                                                    y: 2px;
+                                                    image-fit: contain;
+                                                }
+                                                if !it.has-icon : Text {
+                                                    text: it.letter;
+                                                    color: Pal.acc;
+                                                    font-size: 16px;
+                                                    font-weight: 700;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.pick-toggle(i); }
                                     }
                                 }
                             }
                         }
-                    }
-                    GhostButton {
-                        text: "\u{200F}" + "برگشت";
-                        clicked => { root.view = 3; }
                     }
                 }
 
-                if root.view == 5 : Page {
-                    Text {
-                        text: "\u{200F}" + "انتخاب برنامه";
-                        font-size: 20px;
-                        font-weight: 700;
-                        color: Pal.text;
-                        horizontal-alignment: center;
-                    }
-                    Rectangle {
-                        height: 42px;
-                        background: Pal.card;
-                        border-width: 1px;
-                        border-color: Pal.line;
-                        border-radius: 14px;
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 14px;
-                            search := TextInput {
-                                text <=> root.pick-query;
-                                font-size: 13.5px;
-                                color: Pal.text;
-                                vertical-alignment: center;
-                                horizontal-alignment: right;
-                                single-line: true;
-                                edited => { root.pick-filter(self.text); }
-                            }
-                        }
-                        if root.pick-query == "" && !search.has-focus : Text {
-                            text: "\u{200F}" + "جستجوی برنامه…";
-                            color: Pal.dim;
-                            font-size: 13px;
-                            x: parent.width - self.width - 14px;
-                            vertical-alignment: center;
-                            height: parent.height;
-                        }
-                    }
-                    Text {
-                        text: "\u{200F}" + root.pick-note;
-                        color: Pal.mute;
-                        font-size: 12px;
-                        horizontal-alignment: center;
-                    }
-                    Flickable {
-                        vertical-stretch: 1;
-                        content-height: root.pick-items.length * 58px;
-                        VerticalLayout {
-                            width: parent.width;
-                            for it[i] in root.pick-items : Rectangle {
-                                height: 54px;
-                                background: Pal.card;
-                                border-width: 1px;
-                                border-color: it.selected ? Pal.acc : Pal.line;
-                                border-radius: 14px;
-                                HorizontalLayout {
-                                    padding-left: 14px;
-                                    padding-right: 14px;
-                                    spacing: 10px;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: 24px;
-                                            height: 24px;
-                                            border-radius: 12px;
-                                            background: it.selected ? Pal.acc : Pal.soft;
-                                            if it.selected : Path {
-                                                width: 14px;
-                                                height: 14px;
-                                                x: 5px;
-                                                y: 5px;
-                                                viewbox-width: 24;
-                                                viewbox-height: 24;
-                                                commands: "M5 12.5 L10 17.5 L19 7";
-                                                stroke: #FFFFFF;
-                                                stroke-width: 3px;
-                                                stroke-line-cap: round;
-                                                stroke-line-join: round;
-                                                fill: transparent;
-                                            }
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        alignment: center;
-                                        spacing: 1px;
-                                        Text {
-                                            text: it.name;
-                                            font-size: 13.5px;
-                                            font-weight: 700;
-                                            color: Pal.text;
-                                            overflow: elide;
-                                            horizontal-alignment: right;
-                                        }
-                                        Text {
-                                            text: it.path;
-                                            font-size: 10.5px;
-                                            color: Pal.dim;
-                                            overflow: elide;
-                                            horizontal-alignment: right;
-                                        }
-                                    }
-                                }
-                                TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.pick-toggle(i); }
-                                }
-                            }
-                        }
-                    }
-                    GhostButton {
-                        text: "\u{200F}" + "تموم شد";
-                        clicked => { root.view = 4; }
-                    }
-                }
             }
 
 
@@ -1553,6 +1554,10 @@ export component MainWindow inherits Window {
 
     // ---- close confirmation
     if root.modal-visible : Rectangle {
+        property <float> appear: 0;
+        animate appear { duration: 200ms; easing: ease-out; }
+        init => { self.appear = 1; }
+        opacity: self.appear;
         background: #1F233061;
         TouchArea {
             clicked => { root.modal-cancel(); }
