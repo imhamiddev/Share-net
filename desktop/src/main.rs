@@ -684,22 +684,86 @@ fn cleanup_stale() {
     winfw::unblock_apps();
 }
 
-/// Download the new installer to %TEMP%, launch it and quit so it can replace the files.
-fn download_and_run_update(st: &AppState, url: &str) -> Result<(), String> {
+/// Stop every helper process that keeps files of the install folder open (adb's background
+/// server is the usual one: it keeps running after the app closes and blocks the installer
+/// with "DeleteFile failed; code 5").
+fn kill_helpers() {
+    let _ = adb(&["kill-server"]);
+    let mut c = Command::new("taskkill");
+    c.args(["/F", "/IM", "adb.exe", "/IM", "tun2proxy-bin.exe", "/IM", "sing-box.exe"]);
+    hide(&mut c);
+    let _ = c.output();
+    std::thread::sleep(Duration::from_millis(600));
+}
+
+fn show_progress(weak: &Weak<MainWindow>, text: String, progress: f32) {
+    let _ = weak.upgrade_in_event_loop(move |ui| {
+        ui.set_update_text(text.into());
+        ui.set_update_progress(progress);
+    });
+}
+
+/// Download the new installer to %TEMP% (with a live percentage), launch it and quit so it can
+/// replace the files.
+fn download_and_run_update(st: &AppState, weak: &Weak<MainWindow>, url: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
     if !url.starts_with("https://github.com/imhamiddev/") {
         return Err("آدرس به‌روزرسانی معتبر نیست".into());
     }
     let dest = std::env::temp_dir().join("ShareNet-Setup.exe");
-    let resp = ureq::get(url)
+    let part = std::env::temp_dir().join("ShareNet-Setup.exe.part");
+    let _ = std::fs::remove_file(&dest);
+    let resp = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .build()
+        .get(url)
         .set("User-Agent", "ShareNet-Updater")
         .call()
         .map_err(|e| format!("دانلود ناموفق بود: {e}"))?;
+    let total: u64 = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut reader = resp.into_reader();
+    let mut done: u64 = 0;
+    let mut last_pct: i32 = -1;
     {
-        let mut file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-        std::io::copy(&mut resp.into_reader(), &mut file)
-            .map_err(|e| format!("ذخیره فایل ناموفق بود: {e}"))?;
+        let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("دانلود قطع شد: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("ذخیره فایل ناموفق بود: {e}"))?;
+            done += n as u64;
+            if total > 0 {
+                let pct = (done * 100 / total) as i32;
+                if pct != last_pct {
+                    last_pct = pct;
+                    show_progress(weak, format!("دانلود نسخه جدید… {pct}٪"), pct as f32 / 100.0);
+                }
+            } else {
+                let mb = (done / 1_048_576) as i32;
+                if mb != last_pct {
+                    last_pct = mb;
+                    show_progress(weak, format!("دانلود نسخه جدید… {mb} مگابایت"), -1.0);
+                }
+            }
+        }
+        file.flush().ok();
     }
+    if total > 0 && done != total {
+        let _ = std::fs::remove_file(&part);
+        return Err("دانلود کامل نشد، دوباره امتحان کن".into());
+    }
+    std::fs::rename(&part, &dest).map_err(|e| format!("ذخیره فایل ناموفق بود: {e}"))?;
+    show_progress(weak, "دارم نصب‌کننده رو باز می‌کنم…".into(), 1.0);
     full_disconnect(st);
+    kill_helpers();
     Command::new(&dest)
         .spawn()
         .map_err(|e| format!("اجرای نصب‌کننده ناموفق بود: {e}"))?;
@@ -1879,11 +1943,18 @@ fn main() {
             }
             show_msg(&ui, "", false);
             set_busy(&sh, &ui, true, "دارم نسخه جدید رو دانلود می‌کنم…");
+            ui.set_update_downloading(true);
+            ui.set_update_progress(0.0);
+            ui.set_update_text("دانلود نسخه جدید… ۰٪".into());
             let weak = weak.clone();
             let sh = sh.clone();
             std::thread::spawn(move || {
-                if let Err(e) = download_and_run_update(&sh.st, &url) {
+                let w2 = weak.clone();
+                if let Err(e) = download_and_run_update(&sh.st, &w2, &url) {
                     let _ = weak.upgrade_in_event_loop(move |ui| {
+                        ui.set_update_progress(-1.0);
+                        ui.set_update_downloading(false);
+                        ui.set_update_text("بروزرسانی ناموفق بود، دوباره امتحان کن".into());
                         show_msg(&ui, &e, false);
                         set_busy(&sh, &ui, false, "");
                         render(&ui);
