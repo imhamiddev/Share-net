@@ -624,6 +624,9 @@ export component MainWindow inherits Window {
 
     in-out property <bool> update-visible: false;
     in-out property <string> update-text: "نسخه جدید اومده";
+    in-out property <bool> update-downloading: false;
+    // 0..1 while downloading, -1 = size unknown
+    in-out property <float> update-progress: -1;
 
     in-out property <bool> modal-visible: false;
     in-out property <string> modal-text: "";
@@ -816,6 +819,7 @@ export component MainWindow inherits Window {
                 padding-top: 14px;
                 Rectangle {
                     height: 50px;
+                    clip: true;
                     background: Pal.card;
                     border-width: 1px;
                     border-color: Pal.line;
@@ -828,7 +832,7 @@ export component MainWindow inherits Window {
                             alignment: center;
                             SoftButton {
                                 text: "\u{200F}" + "بروزرسانی";
-                                enabled: !root.busy;
+                                enabled: !root.busy && !root.update-downloading;
                                 clicked => { root.update-clicked(); }
                             }
                         }
@@ -838,6 +842,19 @@ export component MainWindow inherits Window {
                             font-size: 13px;
                             font-weight: 700;
                             vertical-alignment: center;
+                        }
+                    }
+                    if root.update-downloading && root.update-progress >= 0 : Rectangle {
+                        y: parent.height - 4px;
+                        height: 4px;
+                        width: parent.width;
+                        background: Pal.line;
+                        Rectangle {
+                            x: parent.width * (1 - root.update-progress);
+                            width: parent.width * root.update-progress;
+                            height: parent.height;
+                            background: Pal.acc;
+                            animate x, width { duration: 150ms; }
                         }
                     }
                 }

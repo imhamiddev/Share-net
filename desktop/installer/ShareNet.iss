@@ -29,7 +29,9 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 ChangesAssociations=yes
-CloseApplications=yes
+; We stop ShareNet, adb and the tunnel ourselves (see [Code]); adb's background server has no window,
+; so the Windows Restart Manager cannot close it and the install used to fail with "Access is denied".
+CloseApplications=no
 RestartApplications=no
 
 [Languages]
@@ -84,8 +86,42 @@ begin
   end;
 end;
 
+procedure Kill(const Image: String);
+var
+  code: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ' + Image, '', SW_HIDE, ewWaitUntilTerminated, code);
+end;
+
+{ Stop everything that keeps files of the install folder open: the app, the tunnel and adb's
+  background server. Also remove the firewall rules so a killed app cannot leave the PC offline. }
+procedure StopShareNet;
+var
+  code: Integer;
+  adbPath: String;
+begin
+  adbPath := ExpandConstant('{autopf}\ShareNet\adb.exe');
+  if FileExists(adbPath) then
+    Exec(adbPath, 'kill-server', '', SW_HIDE, ewWaitUntilTerminated, code);
+  Kill('ShareNet.exe');
+  Kill('tun2proxy-bin.exe');
+  Kill('sing-box.exe');
+  Kill('adb.exe');
+  Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name="ShareNet KillSwitch"', '', SW_HIDE, ewWaitUntilTerminated, code);
+  Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name="ShareNet AppBlock"', '', SW_HIDE, ewWaitUntilTerminated, code);
+  Sleep(800);
+end;
+
 function InitializeSetup: Boolean;
 begin
+  StopShareNet;
   RemoveOldNsisInstall;
   Result := True;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  { once more right before copying: adb may have been started again by a connected phone }
+  StopShareNet;
+  Result := '';
 end;
