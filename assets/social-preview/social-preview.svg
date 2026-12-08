@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="t d">
+  <title id="t">ShareNet social preview</title>
+  <desc id="d">ShareNet: Your phone's internet. Your entire PC. Android and Windows connectivity over USB.</desc>
+  <defs>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="180%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#222222" flood-opacity=".10"/>
+    </filter>
+    <filter id="softShadow" x="-30%" y="-30%" width="160%" height="180%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#222222" flood-opacity=".08"/>
+    </filter>
+    <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#F7F7F5"/>
+    </linearGradient>
+    <linearGradient id="accentWash" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FF8A35" stop-opacity=".16"/>
+      <stop offset="1" stop-color="#FF7A1A" stop-opacity=".035"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Fixed canvas and background -->
+  <rect width="1280" height="640" fill="#FAF9F6"/>
+  <path d="M0 0H1280V10H0Z" fill="#FF7A1A"/>
+  <circle cx="1110" cy="318" r="270" fill="url(#accentWash)"/>
+  <path d="M48 54H1232" stroke="#E9E6E0" stroke-width="1"/>
+
+  <!-- LEFT: locked editorial text column -->
+  <g font-family="Inter, Arial, Helvetica, sans-serif">
+    <rect x="64" y="91" width="7" height="22" rx="3.5" fill="#FF7A1A"/>
+    <text x="86" y="108" fill="#77746F" font-size="14" font-weight="700" letter-spacing="2.2">ANDROID × WINDOWS CONNECTIVITY</text>
+
+    <text x="62" y="250" fill="#171717" font-size="82" font-weight="800" letter-spacing="-4.5">ShareNet</text>
+    <rect x="66" y="278" width="66" height="5" rx="2.5" fill="#FF7A1A"/>
+
+    <text x="66" y="337" fill="#44413D" font-size="25" font-weight="500" letter-spacing="-.45">Your phone's internet.</text>
+    <text x="66" y="373" fill="#44413D" font-size="25" font-weight="500" letter-spacing="-.45">Your entire PC.</text>
+
+    <!-- technology chips -->
+    <g transform="translate(66 429)">
+      <rect width="104" height="34" rx="17" fill="#F0EEE9"/>
+      <text x="52" y="22" text-anchor="middle" fill="#57534E" font-size="12" font-weight="700" letter-spacing="1">ANDROID</text>
+      <rect x="114" width="91" height="34" rx="17" fill="#F0EEE9"/>
+      <text x="159.5" y="22" text-anchor="middle" fill="#57534E" font-size="12" font-weight="700" letter-spacing="1">WINDOWS</text>
+      <rect x="215" width="67" height="34" rx="17" fill="#FFF0E5"/>
+      <text x="248.5" y="22" text-anchor="middle" fill="#D95E0A" font-size="12" font-weight="700" letter-spacing="1">USB</text>
+    </g>
+
+    <g transform="translate(66 555)">
+      <circle cx="7" cy="0" r="4" fill="#FF7A1A"/>
+      <text x="21" y="5" fill="#8A8781" font-size="13" font-weight="600" letter-spacing="1.2">OPEN SOURCE · FREE · NO ADS</text>
+    </g>
+  </g>
+
+  <!-- RIGHT: hero visual zone -->
+  <g filter="url(#shadow)">
+    <!-- desktop app window -->
+    <rect x="663" y="169" width="476" height="306" rx="22" fill="#FFFFFF" stroke="#EAE8E3" stroke-width="1.5"/>
+    <path d="M663 191Q663 169 685 169H1117Q1139 169 1139 191V211H663Z" fill="#F5F4F1"/>
+    <circle cx="686" cy="190" r="5" fill="#D8D5CF"/>
+    <circle cx="704" cy="190" r="5" fill="#D8D5CF"/>
+    <circle cx="722" cy="190" r="5" fill="#D8D5CF"/>
+    <rect x="1034" y="181" width="82" height="18" rx="9" fill="#ECEAE5"/>
+    <text x="1075" y="194" text-anchor="middle" font-family="Arial, sans-serif" font-size="9" font-weight="700" fill="#77736D" letter-spacing="1">SHARENET</text>
+
+    <!-- desktop app content -->
+    <text x="699" y="250" font-family="Arial, sans-serif" font-size="14" font-weight="700" fill="#272522">Device connection</text>
+    <text x="699" y="272" font-family="Arial, sans-serif" font-size="10" fill="#918D86">Android device detected</text>
+    <rect x="699" y="291" width="404" height="112" rx="14" fill="#FBFAF8" stroke="#EEECE7"/>
+    <circle cx="756" cy="347" r="32" fill="#FFF0E5"/>
+    <circle cx="756" cy="347" r="23" fill="#FF7A1A"/>
+    <path d="M746 347L753 354L767 339" fill="none" stroke="#FFFFFF" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="805" y="339" font-family="Arial, sans-serif" font-size="16" font-weight="700" fill="#262421">Connected</text>
+    <text x="805" y="360" font-family="Arial, sans-serif" font-size="11" fill="#89857F">Internet shared over USB</text>
+    <rect x="805" y="373" width="118" height="5" rx="2.5" fill="#F0EDE7"/>
+    <rect x="805" y="373" width="91" height="5" rx="2.5" fill="#FF7A1A"/>
+    <rect x="1002" y="327" width="76" height="38" rx="19" fill="#FF7A1A"/>
+    <text x="1040" y="351" text-anchor="middle" font-family="Arial, sans-serif" font-size="11" font-weight="700" fill="#FFFFFF">ON</text>
+
+    <!-- desktop base -->
+    <path d="M698 475H1104L1082 493H720Z" fill="#E7E4DE"/>
+    <path d="M720 493H1082" stroke="#D8D4CD" stroke-width="2" stroke-linecap="round"/>
+  </g>
+
+  <!-- phone foreground -->
+  <g filter="url(#softShadow)">
+    <rect x="1055" y="235" width="126" height="242" rx="25" fill="#222222"/>
+    <rect x="1062" y="243" width="112" height="226" rx="19" fill="#FFFFFF"/>
+    <rect x="1095" y="250" width="46" height="7" rx="3.5" fill="#252525"/>
+    <text x="1075" y="286" font-family="Arial, sans-serif" font-size="9" font-weight="700" fill="#77736D">SHARENET</text>
+    <circle cx="1118" cy="342" r="31" fill="#FFF0E5"/>
+    <circle cx="1118" cy="342" r="22" fill="#FF7A1A"/>
+    <path d="M1108 342L1115 349L1129 334" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="1118" y="393" text-anchor="middle" font-family="Arial, sans-serif" font-size="10" font-weight="700" fill="#292724">Connected</text>
+    <text x="1118" y="408" text-anchor="middle" font-family="Arial, sans-serif" font-size="8" fill="#8D8982">USB tethering</text>
+    <rect x="1082" y="426" width="72" height="4" rx="2" fill="#F0EDE7"/>
+    <rect x="1082" y="426" width="55" height="4" rx="2" fill="#FF7A1A"/>
+  </g>
+
+  <!-- USB link: restrained, clear visual metaphor -->
+  <path d="M1117 478C1117 526 1085 532 1039 532H925C891 532 878 515 878 494" fill="none" stroke="#FF7A1A" stroke-width="4" stroke-linecap="round" stroke-dasharray="1 0"/>
+  <circle cx="878" cy="492" r="7" fill="#FF7A1A" stroke="#FAF9F6" stroke-width="4"/>
+  <circle cx="1117" cy="478" r="7" fill="#FF7A1A" stroke="#FAF9F6" stroke-width="4"/>
+
+  <!-- bottom-right identity mark -->
+  <g transform="translate(1010 555)">
+    <path d="M0 0H33" stroke="#DAD6CF" stroke-width="1"/>
+    <text x="42" y="5" font-family="Arial, sans-serif" font-size="10" font-weight="700" fill="#AAA59D" letter-spacing="1.3">IMHAMIDDEV</text>
+  </g>
+</svg>
