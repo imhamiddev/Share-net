@@ -16,78 +16,62 @@
   <img src="./assets/readme/02-how-it-works.svg" alt="How it works: the phone shares its connection, USB carries the traffic, the Windows PC uses it everywhere." width="100%">
 </p>
 
-<div dir="rtl">
+## What is ShareNet?
 
-**ShareNet چیست؟**
+ShareNet connects your Android phone to a Windows PC with a USB cable and routes **all of the PC's internet** through the phone. The PC's IP address becomes the phone's IP address.
 
-ShareNet گوشی اندروید شما را با کابل USB به کامپیوتر ویندوزی وصل می‌کند و **کل اینترنت کامپیوتر** را از مسیر گوشی عبور می‌دهد؛ آیپی کامپیوتر می‌شود همان آیپی گوشی.
-
-اگر روی گوشی VPN روشن باشد، کامپیوتر هم از همان VPN استفاده می‌کند. دیگر لازم نیست روی PC برنامه VPN نصب کنید.
-
-</div>
+If a VPN is running on the phone, the PC uses that VPN too. You no longer need to install a VPN app on the PC.
 
 <p align="center">
   <img src="./assets/readme/03-features.svg" alt="Nine features: one-button connect, whole Windows, guided setup, phone app from the PC, live stats, data cap, kill switch, split tunneling, diagnostics." width="100%">
 </p>
 
-<div dir="rtl">
+## More features
 
-**امکانات بیشتر**
-
-- **آمار زنده:** سرعت دانلود و آپلود و حجم مصرف‌شده، همراه با آیپی و کشور فعلی (با لمس آیپی تازه می‌شود).
-- **سقف حجم:** از «تنظیمات» سقف تعیین کن؛ با ۸۰٪ هشدار می‌دهد و در سقف اتصال را قطع می‌کند.
-- **کیل سویچ:** اگر گوشی ناگهان جدا شد، اینترنت PC بسته می‌شود تا آیپی واقعی لو نرود. دکمه «اینترنت عادی» دوباره بازش می‌کند (Windows Firewall).
-- **Split tunneling (برنامه‌ها):** از «تنظیمات ‹ برنامه‌ها» یکی از چهار حالت را انتخاب کن: همه از گوشی، فقط برنامه‌های انتخابی از گوشی، همه به جز برنامه‌های انتخابی، یا برنامه‌های انتخابی بی‌اینترنت. برنامه‌ها را با انتخاب فایل `.exe` اضافه می‌کنی. حالت‌های «فقط این‌ها» و «به جز این‌ها» با موتور sing-box کار می‌کنند و تغییرشان از اتصال بعدی اعمال می‌شود.
-- **تشخیص مشکل:** چک‌کردن همه‌چیز با یک دکمه و ذخیره گزارش.
-- **سینی ویندوز:** پنجره را به سینی ببند تا اتصال بماند.
-
-</div>
+- **Live stats:** download and upload speed and data used, plus your current IP and country (tap the IP to refresh it).
+- **Data cap:** set a limit in Settings. ShareNet warns you at 80% and disconnects at the limit.
+- **Kill switch:** if the phone is suddenly unplugged, the PC's internet is blocked so your real IP is not exposed. The "Normal internet" button reopens it (Windows Firewall).
+- **Split tunneling (Programs):** in Settings → Programs, pick one of four modes: everything through the phone, only selected programs through the phone, everything except selected programs, or selected programs offline. Add programs by choosing their `.exe` file. The "only these" and "all except these" modes use the sing-box engine, and changes apply from the next connection.
+- **Diagnostics:** check everything with one button and save a report.
+- **Windows tray:** close the window to the tray and the connection stays up.
 
 <p align="center">
   <img src="./assets/readme/04-quick-start.svg" alt="Quick start in five steps: install on Windows, enable USB debugging, plug in the phone, install the phone app, press connect." width="100%">
 </p>
 
-<div dir="rtl">
+## Quick start
 
-**شروع سریع**
+1. **Download:** install the Windows version on your PC.
+2. **Turn on USB debugging:** on the phone go to *Settings → About phone* and tap "Build number" 7 times. Then enable *Developer options → USB debugging*.
+3. **Connect:** plug the phone into the PC with a cable and accept the *Allow USB debugging* prompt on the phone.
+4. **Install on the phone:** open ShareNet on the PC and (first time only) press **Install on phone**.
+5. **Connect:** press the big button. When it says **Connected**, the PC's internet is going through the phone.
 
-1. **دانلود:** نسخه ویندوز را روی PC نصب کنید.
-2. **USB debugging را روشن کنید:** روی گوشی به *تنظیمات ← درباره گوشی* بروید و «شماره بیلد» را ۷ بار بزنید. بعد *گزینه‌های توسعه‌دهنده ← USB debugging* را روشن کنید.
-3. **وصل کنید:** گوشی را با کابل به PC بزنید و پیام *Allow USB debugging* را روی گوشی تایید کنید.
-4. **نصب روی گوشی:** برنامه ShareNet را روی PC باز کنید و (فقط بار اول) دکمه **نصب روی گوشی** را بزنید.
-5. **اتصال:** دکمه بزرگ را بزنید. وقتی نوشت **«متصل»**، اینترنت کامپیوتر از گوشی است.
-
-برای استفاده از VPN گوشی، آن را قبل از اتصال روشن کنید. برای قطع، دوباره همان دکمه را بزنید.
-
-</div>
+To use the phone's VPN, turn it on before connecting. To disconnect, press the same button again.
 
 <p align="center">
   <img src="./assets/readme/05-requirements.svg" alt="Requirements: Windows 10 or 11 64-bit, Android 7.0 or newer, a USB data cable." width="100%">
 </p>
 
-<div dir="rtl">
+## Requirements
 
-**نیازمندی‌ها**
+- Windows 10 or 11 (64-bit)
+- Android 7 or newer
+- A USB **data** cable (charge-only cables do not work)
 
-- ویندوز ۱۰ یا ۱۱ (۶۴ بیتی)
-- گوشی اندروید ۷ یا بالاتر
-- کابل USB **داده** (کابل‌های فقط‌شارژ کار نمی‌کنند)
+## Good to know
 
-**خوب است بدانید**
+- The Windows app asks for administrator rights when it starts. This is needed to create the virtual network adapter.
+- Internet usage comes from your phone's plan, so it counts against the phone's data allowance.
+- UDP traffic (online games, video calls) also goes through USB, as long as the phone app is up to date. If UDP does not work, use "Diagnostics → Update phone app", or turn UDP off in Settings.
+- Only one phone is used at a time. If several are connected, choose one on the main screen.
 
-- برنامه ویندوز هنگام اجرا دسترسی ادمین می‌خواهد؛ برای ساخت کارت شبکه مجازی لازم است.
-- اینترنت از اشتراک گوشی مصرف می‌شود، پس حجم بسته گوشی کم می‌شود.
-- ترافیک UDP (بازی آنلاین، تماس تصویری) از مسیر USB هم رد می‌شود، به شرط اینکه اپ گوشی به‌روز باشد. اگر UDP کار نکرد، از «تشخیص مشکل ‹ آپدیت اپ گوشی» استفاده کن یا UDP را از «تنظیمات» خاموش کن.
-- هم‌زمان فقط از یک گوشی استفاده می‌شود؛ اگر چند گوشی وصل باشد، توی صفحه اصلی انتخابش می‌کنی.
+## Troubleshooting
 
-**مشکلی پیش آمد؟**
-
-| مشکل | راه‌حل |
+| Problem | Fix |
 |---|---|
-| گوشی پیدا نمی‌شود | USB debugging را روشن کنید، از کابل داده استفاده کنید، حالت USB را روی File Transfer بگذارید. اگر باز هم پیدا نشد، درایور USB گوشی را روی ویندوز نصب کنید |
-| روی گوشی پیام تایید نمی‌آید | صفحه گوشی را روشن و قفل را باز کنید، کابل را دوباره بزنید |
-| وصل شد ولی سایت‌ها باز نمی‌شوند | مطمئن شوید اینترنت (یا VPN) گوشی خودش وصل است، بعد یک بار قطع و وصل کنید |
-| پروکسی روی گوشی بالا نیامد | اپ ShareNet را روی گوشی باز کنید و «شروع» را بزنید؛ بهینه‌سازی باتری آن را خاموش کنید |
-| اینترنت PC بعد از بسته شدن ناگهانی قطع ماند | برنامه را دوباره باز کنید و Connect و Disconnect بزنید، یا PC را ری‌استارت کنید |
-
-</div>
+| The phone is not detected | Turn on USB debugging, use a data cable, and set the USB mode to File Transfer. If it still does not show up, install your phone's USB driver on Windows |
+| No confirmation prompt on the phone | Turn the phone screen on and unlock it, then replug the cable |
+| Connected, but websites do not open | Make sure the phone's own internet (or VPN) is working, then disconnect and connect once |
+| The proxy did not start on the phone | Open the ShareNet app on the phone and press "Start", and turn off battery optimization for it |
+| PC internet stays blocked after an abrupt shutdown | Reopen the app and press Connect then Disconnect, or restart the PC |
