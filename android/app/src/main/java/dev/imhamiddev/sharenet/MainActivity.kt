@@ -389,6 +389,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // no delayed refresh may touch the views of a screen that is gone
+        handler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
