@@ -28,10 +28,11 @@
             </intent-filter>
         </activity>
 
-        <!-- lets the PC app switch sharing off on the phone (adb shell am broadcast) -->
+        <!-- lets the PC app switch sharing off on the phone (adb shell am broadcast). The DUMP permission is held by the adb shell but not by normal apps, so other apps cannot stop sharing. -->
         <receiver
             android:name=".StopReceiver"
-            android:exported="true">
+            android:exported="true"
+            android:permission="android.permission.DUMP">
             <intent-filter>
                 <action android:name="dev.imhamiddev.sharenet.STOP" />
             </intent-filter>
