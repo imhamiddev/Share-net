@@ -7,6 +7,7 @@ mod relay;
 mod settings;
 mod singbox;
 mod tray;
+mod usage;
 mod winfw;
 
 use std::cell::RefCell;
@@ -98,6 +99,7 @@ struct ConnectInfo {
     pc_outdated: bool,
     ip: Option<String>,
     country: Option<String>,
+    country_code: Option<String>,
     /// None = UDP switched off in settings, Some(false) = the phone app could not do it
     udp: Option<bool>,
 }
@@ -323,16 +325,170 @@ fn fetch_ip_via_proxy() -> Option<String> {
     ip.trim().parse::<std::net::IpAddr>().ok().map(|a| a.to_string())
 }
 
-fn fetch_country_via_proxy() -> Option<String> {
+/// (country name, two-letter country code) of the IP the internet sees us as.
+fn fetch_country_via_proxy() -> Option<(String, String)> {
     let body = proxy_http_get("ip-api.com", "/json/?fields=country,countryCode")?;
     let v: serde_json::Value = serde_json::from_str(&body).ok()?;
     // plain HTTP again: keep it short and free of control characters before it reaches the UI
     let c: String = v.get("country")?.as_str()?.chars().filter(|ch| !ch.is_control()).take(60).collect();
     if c.is_empty() {
-        None
-    } else {
-        Some(c)
+        return None;
     }
+    let cc: String = v
+        .get("countryCode")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .chars()
+        .filter(|ch| ch.is_ascii_alphabetic())
+        .take(2)
+        .collect::<String>()
+        .to_lowercase();
+    Some((c, if cc.len() == 2 { cc } else { String::new() }))
+}
+
+/// Decode a PNG into RGBA pixels.
+fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut r = dec.read_info().ok()?;
+    let mut buf = vec![0u8; r.output_buffer_size()];
+    let info = r.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let n = (info.width as usize) * (info.height as usize);
+    let mut px: Vec<u8> = Vec::with_capacity(n * 4);
+    match info.color_type {
+        png::ColorType::Rgba => px.extend_from_slice(raw),
+        png::ColorType::Rgb => {
+            for c in raw.chunks_exact(3) {
+                px.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for c in raw.chunks_exact(2) {
+                px.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for c in raw.iter() {
+                px.extend_from_slice(&[*c, *c, *c, 255]);
+            }
+        }
+        _ => return None,
+    }
+    if px.len() != n * 4 {
+        return None;
+    }
+    Some((info.width, info.height, px))
+}
+
+/// The flag picture of a country (cached on disk after the first download).
+fn load_flag_pixels(cc: &str) -> Option<(u32, u32, Vec<u8>)> {
+    if cc.len() != 2 || !cc.chars().all(|c| c.is_ascii_lowercase()) {
+        return None;
+    }
+    let dir = settings::data_dir()?.join("flags");
+    let file = dir.join(format!("{cc}.png"));
+    let bytes = match std::fs::read(&file) {
+        Ok(b) if !b.is_empty() => b,
+        _ => {
+            let resp = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .get(&format!("https://flagcdn.com/w160/{cc}.png"))
+                .call()
+                .ok()?;
+            let mut b = Vec::new();
+            resp.into_reader().take(300 * 1024).read_to_end(&mut b).ok()?;
+            // only keep it if it really is a picture we can read
+            decode_png_rgba(&b)?;
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(&file, &b);
+            b
+        }
+    };
+    decode_png_rgba(&bytes)
+}
+
+/// Fetch the flag in the background and show it on the home screen.
+fn show_flag(weak: Weak<MainWindow>, cc: String) {
+    std::thread::spawn(move || {
+        let px = load_flag_pixels(&cc);
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            if !ui.get_connected() {
+                return;
+            }
+            match px {
+                Some((w, h, p)) => {
+                    ui.set_flag(Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&p, w, h)));
+                    ui.set_has_flag(true);
+                }
+                None => ui.set_has_flag(false),
+            }
+        });
+    });
+}
+
+fn fmt_short(n: u64) -> String {
+    let f = n as f64;
+    if n == 0 {
+        String::new()
+    } else if f < 1_048_576.0 {
+        "<1M".to_string()
+    } else if f < 1_073_741_824.0 {
+        format!("{:.0}M", f / 1_048_576.0)
+    } else {
+        format!("{:.1}G", f / 1_073_741_824.0)
+    }
+}
+
+/// 3725 -> "1:02:05"
+fn fmt_hms(secs: u64) -> String {
+    format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+/// Everything the statistics page shows, as plain strings (so it can travel between threads).
+struct StatsUi {
+    bars: Vec<(String, f32, String, bool)>,
+    week_total: String,
+    today: String,
+    time_today: String,
+    week: String,
+    time_week: String,
+    all: String,
+    time_all: String,
+    sessions: String,
+}
+
+fn stats_ui() -> StatsUi {
+    let s = usage::snapshot();
+    StatsUi {
+        bars: s.bars.iter().map(|b| (b.label.to_string(), b.frac, fmt_short(b.bytes), b.today)).collect(),
+        week_total: fmt_bytes(s.week_bytes),
+        today: fmt_bytes(s.today_bytes),
+        time_today: fmt_hms(s.today_secs),
+        week: fmt_bytes(s.week_bytes),
+        time_week: fmt_hms(s.week_secs),
+        all: fmt_bytes(s.all_bytes),
+        time_all: fmt_hms(s.all_secs),
+        sessions: s.sessions.to_string(),
+    }
+}
+
+fn apply_stats(ui: &MainWindow, s: StatsUi) {
+    let bars: Vec<BarItem> = s
+        .bars
+        .into_iter()
+        .map(|(label, frac, text, today)| BarItem { label: label.into(), frac, text: text.into(), today })
+        .collect();
+    ui.set_stats_bars(ModelRc::new(VecModel::from(bars)));
+    ui.set_stats_week_total(s.week_total.into());
+    ui.set_stats_today(s.today.into());
+    ui.set_stats_time_today(s.time_today.into());
+    ui.set_stats_week(s.week.into());
+    ui.set_stats_time_week(s.time_week.into());
+    ui.set_stats_all(s.all.into());
+    ui.set_stats_time_all(s.time_all.into());
+    ui.set_stats_sessions(s.sessions.into());
 }
 
 fn kill_tunnel(st: &AppState) {
@@ -638,12 +794,17 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
         }
         std::thread::sleep(Duration::from_millis(700));
     }
-    let country = if ip.is_some() { fetch_country_via_proxy() } else { None };
+    let (country, country_code) = match if ip.is_some() { fetch_country_via_proxy() } else { None } {
+        Some((n, c)) => (Some(n), Some(c)),
+        None => (None, None),
+    };
+    usage::new_session();
     Ok(ConnectInfo {
         phone_outdated,
         pc_outdated,
         ip,
         country,
+        country_code,
         udp: if cfg.udp { Some(udp_ok) } else { None },
     })
 }
@@ -660,6 +821,7 @@ fn stop_phone() {
 /// The user (or a limit) ends the connection on purpose: nothing may stay blocked afterwards,
 /// not even by the kill switch.
 fn full_disconnect(st: &AppState) {
+    usage::save(); // write the statistics down before anything is torn down
     st.expected.store(false, Ordering::SeqCst);
     kill_tunnel(st);
     stop_phone();
@@ -1168,6 +1330,7 @@ fn render(ui: &MainWindow) {
     if !c {
         ui.set_ip_visible(false);
         ui.set_ip_country("".into());
+        ui.set_has_flag(false);
     }
 }
 
@@ -1320,7 +1483,8 @@ fn initial_dark() -> bool {
             }
         }
     }
-    system_dark()
+    // the design is dark first; the user can switch to light and that choice is remembered
+    true
 }
 
 /// Windows file picker (through PowerShell, so no extra dependency). Returns the chosen .exe paths.
@@ -1664,15 +1828,23 @@ fn start_pick_load(weak: Weak<MainWindow>, sh: Arc<Shared>) {
 /// Re-read the public IP (and country) through the phone and show it.
 fn refresh_ip(weak: Weak<MainWindow>) {
     let ip = fetch_ip_via_proxy();
-    let country = if ip.is_some() { fetch_country_via_proxy() } else { None };
+    let (country, cc) = match if ip.is_some() { fetch_country_via_proxy() } else { None } {
+        Some((n, c)) => (n, c),
+        None => (String::new(), String::new()),
+    };
     let _ = weak.upgrade_in_event_loop(move |ui| {
         if !ui.get_connected() {
             return;
         }
         if let Some(ip) = ip {
             ui.set_ip_text(ip.into());
-            ui.set_ip_country(country.unwrap_or_default().into());
+            ui.set_ip_country(country.into());
             ui.set_ip_visible(true);
+            if !cc.is_empty() {
+                show_flag(ui.as_weak(), cc);
+            } else {
+                ui.set_has_flag(false);
+            }
         }
     });
 }
@@ -1685,9 +1857,14 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
         let mut last_save = Instant::now();
         let mut dirty = false;
         let mut warned = false;
+        let mut last_tick: Option<Instant> = None;
+        let mut sec_acc = 0.0f64;
         loop {
             std::thread::sleep(Duration::from_secs(1));
             if !tunnel_alive(&sh.st) {
+                usage::save();
+                last_tick = None;
+                sec_acc = 0.0;
                 if last.is_some() {
                     // the connection ended: write the usage down and start fresh next time
                     last = None;
@@ -1700,9 +1877,17 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
                 }
                 continue;
             }
+            // connected time (whole seconds, the remainder carries over)
+            let tick = Instant::now();
+            let dt = last_tick.map(|t| tick.duration_since(t).as_secs_f64()).unwrap_or(0.0).min(10.0);
+            last_tick = Some(tick);
             if sh.busy.load(Ordering::SeqCst) {
                 continue;
             }
+            sec_acc += dt;
+            let whole = sec_acc.floor();
+            sec_acc -= whole;
+            usage::add(0, 0, whole as u64);
             let Some(p) = fetch_stats() else { continue };
             let now = Instant::now();
             let (du, dd, up_rate, down_rate) = match last {
@@ -1719,6 +1904,7 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
                 let mut g = sh.st.settings.lock().unwrap();
                 if du + dd > 0 {
                     g.used_bytes = g.used_bytes.saturating_add(du + dd);
+                    usage::add(du, dd, 0);
                     dirty = true;
                 }
                 g.clone()
@@ -1770,6 +1956,8 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
             } else {
                 None
             };
+            usage::save_throttled();
+            let stats_now = stats_ui();
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 if !ui.get_connected() {
                     return;
@@ -1778,6 +1966,7 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
                 ui.set_up_text(up_t.into());
                 ui.set_used_text(used_t.into());
                 ui.set_usage_text(usage_t.into());
+                apply_stats(&ui, stats_now);
                 if let Some(t) = warn_text {
                     show_msg(&ui, &t, true);
                 }
@@ -1920,7 +2109,7 @@ fn main() {
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         match res {
                             Ok(info) => {
-                                let ConnectInfo { phone_outdated, pc_outdated, ip, country, udp } = info;
+                                let ConnectInfo { phone_outdated, pc_outdated, ip, country, country_code, udp } = info;
                                 ui.set_connected(true);
                                 ui.set_phone_outdated(phone_outdated);
                                 ui.set_kill_active(false);
@@ -1931,6 +2120,10 @@ fn main() {
                                     ui.set_ip_text(ip.into());
                                     ui.set_ip_country(country.unwrap_or_default().into());
                                     ui.set_ip_visible(true);
+                                    match country_code {
+                                        Some(cc) if !cc.is_empty() => show_flag(ui.as_weak(), cc),
+                                        _ => ui.set_has_flag(false),
+                                    }
                                 }
                                 if pc_outdated {
                                     show_msg(&ui, "نسخه اپ گوشی از نسخه ویندوز جدیدتره؛ برنامه ویندوز رو هم به آخرین نسخه آپدیت کن", true);
@@ -2179,6 +2372,23 @@ fn main() {
     });
 
     // ---- back from diagnostics / settings
+    ui.on_open_stats({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                apply_stats(&ui, stats_ui());
+            }
+        }
+    });
+    ui.on_stats_reset({
+        let weak = ui.as_weak();
+        move || {
+            usage::reset();
+            if let Some(ui) = weak.upgrade() {
+                apply_stats(&ui, stats_ui());
+            }
+        }
+    });
     ui.on_back_clicked({
         let weak = ui.as_weak();
         let sh = sh.clone();
