@@ -30,6 +30,10 @@ class Socks5Server(private val port: Int) {
     private val pool = Executors.newCachedThreadPool()
     @Volatile private var server: ServerSocket? = null
 
+    /** Every socket we opened (clients and remote ends), so stop() can close them all. */
+    private val open: MutableSet<Socket> =
+        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Socket, Boolean>())
+
     val activeConnections = AtomicInteger(0)
     val totalConnections = AtomicLong(0)
     val bytesUp = AtomicLong(0)
@@ -48,6 +52,12 @@ class Socks5Server(private val port: Int) {
             while (!s.isClosed) {
                 try {
                     val c = s.accept()
+                    if (open.size >= MAX_OPEN_SOCKETS) {
+                        // far more than any real use: refuse instead of running out of threads / fds
+                        try { c.close() } catch (_: IOException) {}
+                        continue
+                    }
+                    open.add(c)
                     pool.execute { handle(c) }
                 } catch (e: IOException) {
                     break
@@ -59,6 +69,10 @@ class Socks5Server(private val port: Int) {
     fun stop() {
         try { server?.close() } catch (_: IOException) {}
         pool.shutdownNow()
+        for (c in open.toList()) {
+            try { c.close() } catch (_: IOException) {}
+        }
+        open.clear()
     }
 
     private fun reply(out: OutputStream, code: Int) {
@@ -127,6 +141,7 @@ class Socks5Server(private val port: Int) {
 
             val r = Socket()
             remote = r
+            open.add(r)
             try {
                 r.tcpNoDelay = true
                 r.connect(InetSocketAddress(host, dstPort), 12_000)
@@ -153,6 +168,8 @@ class Socks5Server(private val port: Int) {
         } finally {
             try { remote?.close() } catch (_: IOException) {}
             try { client.close() } catch (_: IOException) {}
+            remote?.let { open.remove(it) }
+            open.remove(client)
             if (counted) activeConnections.decrementAndGet()
         }
     }
