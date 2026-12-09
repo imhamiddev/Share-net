@@ -22,6 +22,11 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class Socks5Server(private val port: Int) {
 
+    private companion object {
+        const val HANDSHAKE_TIMEOUT_MS = 15_000
+        const val MAX_OPEN_SOCKETS = 4096
+    }
+
     private val pool = Executors.newCachedThreadPool()
     @Volatile private var server: ServerSocket? = null
 
@@ -82,6 +87,8 @@ class Socks5Server(private val port: Int) {
         var remote: Socket? = null
         try {
             client.tcpNoDelay = true
+            // a client that connects and then says nothing must not keep a thread forever
+            client.soTimeout = HANDSHAKE_TIMEOUT_MS
             val input = DataInputStream(BufferedInputStream(client.getInputStream()))
             val out = client.getOutputStream()
 
@@ -128,6 +135,7 @@ class Socks5Server(private val port: Int) {
                 return
             }
             reply(out, 0)
+            client.soTimeout = 0 // the relay phase may be idle for a long time
 
             val rIn = r.getInputStream()
             val rOut = r.getOutputStream()
