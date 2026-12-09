@@ -687,12 +687,28 @@ fn restart_as_admin(st: &AppState) -> Result<(), String> {
     Err("اجازه ادمین داده نشد. دوباره امتحان کن و توی پنجره ویندوز روی «Yes» بزن".into())
 }
 
+/// Stop our own helper processes, found by path. Same-named programs that belong to something
+/// else (for example the user's own sing-box VPN client) are left alone.
+fn kill_own(names: &[&str]) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(dir) = exe.parent() else { return };
+    let dir = dir.display().to_string().replace('\'', "''");
+    let list = names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(",");
+    let script = format!(
+        "Get-Process -Name {list} -ErrorAction SilentlyContinue | \
+         Where-Object {{ $_.Path -and $_.Path.StartsWith('{dir}', [System.StringComparison]::OrdinalIgnoreCase) }} | \
+         Stop-Process -Force -ErrorAction SilentlyContinue"
+    );
+    let mut c = Command::new("powershell");
+    hide(&mut c);
+    c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .stdin(Stdio::null());
+    let _ = c.output();
+}
+
 /// A previous run that crashed may have left a tunnel process (and blocked-program rules) behind.
 fn cleanup_stale() {
-    let mut c = Command::new("taskkill");
-    c.args(["/F", "/IM", "tun2proxy-bin.exe", "/IM", "sing-box.exe"]);
-    hide(&mut c);
-    let _ = c.output();
+    kill_own(&["tun2proxy-bin", "sing-box"]);
     winfw::unblock_apps();
 }
 
@@ -701,10 +717,7 @@ fn cleanup_stale() {
 /// with "DeleteFile failed; code 5").
 fn kill_helpers() {
     let _ = adb(&["kill-server"]);
-    let mut c = Command::new("taskkill");
-    c.args(["/F", "/IM", "adb.exe", "/IM", "tun2proxy-bin.exe", "/IM", "sing-box.exe"]);
-    hide(&mut c);
-    let _ = c.output();
+    kill_own(&["adb", "tun2proxy-bin", "sing-box"]);
     std::thread::sleep(Duration::from_millis(600));
 }
 
