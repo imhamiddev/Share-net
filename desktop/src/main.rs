@@ -519,7 +519,19 @@ fn launch_and_wait_proxy(secs: u64) -> bool {
     false
 }
 
+/// Connect, and if it fails leave nothing behind: no half-started tunnel engine, no relay holding
+/// its port and no adb forwards (the next attempt would otherwise trip over them).
 fn connect(st: &AppState) -> Result<ConnectInfo, String> {
+    let res = connect_inner(st);
+    if res.is_err() {
+        st.expected.store(false, Ordering::SeqCst);
+        kill_tunnel(st);
+        remove_forwards();
+    }
+    res
+}
+
+fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
     kill_tunnel(st);
     st.expected.store(false, Ordering::SeqCst);
 
