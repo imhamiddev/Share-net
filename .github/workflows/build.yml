@@ -77,7 +77,8 @@ jobs:
           Invoke-WebRequest https://dl.google.com/android/repository/platform-tools-latest-windows.zip -OutFile pt.zip
           Expand-Archive pt.zip -DestinationPath pt
           Copy-Item pt/platform-tools/adb.exe, pt/platform-tools/AdbWinApi.dll, pt/platform-tools/AdbWinUsbApi.dll $stage
-          gh release download --repo tun2proxy/tun2proxy --pattern "tun2proxy-x86_64-pc-windows-msvc.zip" --dir t2p
+          # tun2proxy pinned too, so a new upstream release can never change what we ship
+          gh release download v0.8.7 --repo tun2proxy/tun2proxy --pattern "tun2proxy-x86_64-pc-windows-msvc.zip" --dir t2p
           Expand-Archive (Get-ChildItem t2p/*.zip).FullName -DestinationPath t2p/x
           Copy-Item (Get-ChildItem t2p/x -Recurse -Filter tun2proxy-bin.exe | Select-Object -First 1).FullName $stage
           $w = Get-ChildItem t2p/x -Recurse -Filter wintun.dll | Select-Object -First 1
