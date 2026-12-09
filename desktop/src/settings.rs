@@ -67,7 +67,17 @@ pub fn save(s: &Settings) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(t) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(p, t);
+        // write next to the file and rename over it, so a crash or power loss in the middle of a
+        // save can never leave a half-written settings.json (which would reset every setting)
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, &t).is_ok() {
+            if std::fs::rename(&tmp, &p).is_err() {
+                let _ = std::fs::write(&p, &t);
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::write(&p, &t);
+        }
     }
 }
 
