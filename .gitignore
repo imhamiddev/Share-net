@@ -4,3 +4,9 @@ build/
 .gradle/
 local.properties
 *.apk
+*.whl
+*.jks
+*.keystore
+*.log
+.env
+dist/
