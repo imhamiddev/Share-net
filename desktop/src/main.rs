@@ -301,8 +301,10 @@ fn proxy_http_get(host: &str, path: &str) -> Option<String> {
             .as_bytes(),
     )
     .ok()?;
-    let mut body = String::new();
-    s.read_to_string(&mut body).ok()?;
+    // never read more than 64 KB: the answer comes from the internet and must not fill the memory
+    let mut raw: Vec<u8> = Vec::new();
+    s.take(64 * 1024).read_to_end(&mut raw).ok()?;
+    let body = String::from_utf8_lossy(&raw).to_string();
     let (head, payload) = body.split_once("\r\n\r\n")?;
     if !head.starts_with("HTTP/1.") || !head.contains(" 200") {
         return None;
