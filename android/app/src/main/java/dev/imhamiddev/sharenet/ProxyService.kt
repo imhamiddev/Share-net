@@ -63,7 +63,13 @@ class ProxyService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        goForeground()
+        try {
+            goForeground()
+        } catch (e: Exception) {
+            // e.g. Android 12+ refuses a foreground start from the background after a system restart
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (!usbDebuggingOn(this)) { // refuse to run without USB debugging
             stopSelf()
             return START_NOT_STICKY
