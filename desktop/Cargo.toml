@@ -11,6 +11,8 @@ serde_json = "1"
 ureq = "2"
 # decodes the program icons we extract
 png = "0.17"
+# SHA-256 of the downloaded update installer
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 # system tray icon (the window can hide there while the connection stays up)

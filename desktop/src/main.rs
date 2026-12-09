@@ -61,6 +61,8 @@ struct Shared {
     busy: AtomicBool,
     admin: bool,
     update_url: Mutex<Option<String>>,
+    /// "sha256:..." that GitHub publishes for the update installer
+    update_digest: Mutex<Option<String>>,
     /// phones seen by the last status check (for the picker)
     devs: Mutex<Vec<Dev>>,
     ip_busy: AtomicBool,
@@ -728,15 +730,37 @@ fn show_progress(weak: &Weak<MainWindow>, text: String, progress: f32) {
     });
 }
 
+/// SHA-256 of a file as lowercase hex.
+fn sha256_file(p: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut f = std::fs::File::open(p).map_err(|e| e.to_string())?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Download the new installer to %TEMP% (with a live percentage), launch it and quit so it can
 /// replace the files.
-fn download_and_run_update(st: &AppState, weak: &Weak<MainWindow>, url: &str) -> Result<(), String> {
+fn download_and_run_update(st: &AppState, weak: &Weak<MainWindow>, url: &str, digest: &str) -> Result<(), String> {
     use std::io::{Read, Write};
     if !url.starts_with("https://github.com/imhamiddev/") {
         return Err("آدرس به‌روزرسانی معتبر نیست".into());
     }
-    let dest = std::env::temp_dir().join("ShareNet-Setup.exe");
-    let part = std::env::temp_dir().join("ShareNet-Setup.exe.part");
+    // not a fixed, guessable name: other programs must not be able to pre-place or swap the file
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tag = format!("{}-{nonce:x}", std::process::id());
+    let dest = std::env::temp_dir().join(format!("ShareNet-Setup-{tag}.exe"));
+    let part = std::env::temp_dir().join(format!("ShareNet-Setup-{tag}.exe.part"));
     let _ = std::fs::remove_file(&dest);
     let resp = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
@@ -785,6 +809,13 @@ fn download_and_run_update(st: &AppState, weak: &Weak<MainWindow>, url: &str) ->
         let _ = std::fs::remove_file(&part);
         return Err("دانلود کامل نشد، دوباره امتحان کن".into());
     }
+    // the installer runs with administrator rights: only run exactly what GitHub published
+    let want = digest.trim().trim_start_matches("sha256:").to_lowercase();
+    let got = sha256_file(&part).unwrap_or_default();
+    if want.is_empty() || got != want {
+        let _ = std::fs::remove_file(&part);
+        return Err("فایل دانلودشده با فایل اصلی نمی‌خونه (هش اشتباهه)؛ برای امنیت نصبش نکردم".into());
+    }
     std::fs::rename(&part, &dest).map_err(|e| format!("ذخیره فایل ناموفق بود: {e}"))?;
     show_progress(weak, "دارم نصب‌کننده رو باز می‌کنم…".into(), 1.0);
     full_disconnect(st);
@@ -799,6 +830,8 @@ fn download_and_run_update(st: &AppState, weak: &Weak<MainWindow>, url: &str) ->
 struct Asset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -848,6 +881,11 @@ fn check_update(weak: Weak<MainWindow>, sh: Arc<Shared>) {
         if !newer(&rel.tag_name, env!("CARGO_PKG_VERSION")) {
             return;
         }
+        // without a published SHA-256 we cannot verify the installer, so we do not offer it
+        let Some(digest) = asset.digest.clone().filter(|d| d.starts_with("sha256:")) else {
+            return;
+        };
+        *sh.update_digest.lock().unwrap() = Some(digest);
         *sh.update_url.lock().unwrap() = Some(asset.browser_download_url.clone());
         let text = format!("نسخه {} اومده", rel.tag_name);
         let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -1761,6 +1799,7 @@ fn main() {
         busy: AtomicBool::new(false),
         admin,
         update_url: Mutex::new(None),
+        update_digest: Mutex::new(None),
         devs: Mutex::new(Vec::new()),
         ip_busy: AtomicBool::new(false),
         diag_busy: AtomicBool::new(false),
@@ -1963,6 +2002,7 @@ fn main() {
         move || {
             let ui = weak.unwrap();
             let Some(url) = sh.update_url.lock().unwrap().clone() else { return };
+            let Some(digest) = sh.update_digest.lock().unwrap().clone() else { return };
             if sh.busy.load(Ordering::SeqCst) {
                 return;
             }
@@ -1975,7 +2015,7 @@ fn main() {
             let sh = sh.clone();
             std::thread::spawn(move || {
                 let w2 = weak.clone();
-                if let Err(e) = download_and_run_update(&sh.st, &w2, &url) {
+                if let Err(e) = download_and_run_update(&sh.st, &w2, &url, &digest) {
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         ui.set_update_progress(-1.0);
                         ui.set_update_downloading(false);
