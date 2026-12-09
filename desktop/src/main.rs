@@ -94,6 +94,8 @@ struct Status {
 struct ConnectInfo {
     /// the phone app is too old for live stats / UDP (the user can update it with a button)
     phone_outdated: bool,
+    /// the phone app is NEWER than this Windows app (the user should update Windows)
+    pc_outdated: bool,
     ip: Option<String>,
     country: Option<String>,
     /// None = UDP switched off in settings, Some(false) = the phone app could not do it
@@ -357,6 +359,15 @@ fn remove_forwards() {
     }
 }
 
+/// The version name of the ShareNet app on the phone (e.g. "1.1.0"), if adb can tell.
+fn phone_version() -> Option<String> {
+    let out = adb(&["shell", "dumpsys", "package", PKG]).ok()?;
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("versionName="))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 fn app_installed_on_phone() -> bool {
     adb(&["shell", "pm", "path", PKG])
         .map(|o| o.contains("package:"))
@@ -572,7 +583,12 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
 
     // An old phone app (from before stats / UDP existed) is never touched without the user's say-so:
     // we only notice it and let the UI offer an "update" button.
-    let phone_outdated = fetch_stats().is_none();
+    // The Windows and phone apps must be the same version: older phone app -> "update" button,
+    // newer phone app -> tell the user to update Windows.
+    let pc_ver = env!("CARGO_PKG_VERSION");
+    let ph_ver = phone_version();
+    let phone_outdated = fetch_stats().is_none() || ph_ver.as_deref().map(|v| newer(pc_ver, v)).unwrap_or(false);
+    let pc_outdated = ph_ver.as_deref().map(|v| newer(v, pc_ver)).unwrap_or(false);
 
     // UDP needs the new phone app; an old one simply has nothing listening on the UDP port.
     let mut udp_ok = false;
@@ -625,6 +641,7 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
     let country = if ip.is_some() { fetch_country_via_proxy() } else { None };
     Ok(ConnectInfo {
         phone_outdated,
+        pc_outdated,
         ip,
         country,
         udp: if cfg.udp { Some(udp_ok) } else { None },
@@ -1903,7 +1920,7 @@ fn main() {
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         match res {
                             Ok(info) => {
-                                let ConnectInfo { phone_outdated, ip, country, udp } = info;
+                                let ConnectInfo { phone_outdated, pc_outdated, ip, country, udp } = info;
                                 ui.set_connected(true);
                                 ui.set_phone_outdated(phone_outdated);
                                 ui.set_kill_active(false);
@@ -1915,7 +1932,9 @@ fn main() {
                                     ui.set_ip_country(country.unwrap_or_default().into());
                                     ui.set_ip_visible(true);
                                 }
-                                if udp == Some(false) && !phone_outdated {
+                                if pc_outdated {
+                                    show_msg(&ui, "نسخه اپ گوشی از نسخه ویندوز جدیدتره؛ برنامه ویندوز رو هم به آخرین نسخه آپدیت کن", true);
+                                } else if udp == Some(false) && !phone_outdated {
                                     show_msg(&ui, "وصل شدی ولی UDP کار نمی‌کنه. از «تشخیص مشکل» نگاه کن", true);
                                 }
                             }
