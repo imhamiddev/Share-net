@@ -314,18 +314,16 @@ fn proxy_http_get(host: &str, path: &str) -> Option<String> {
 
 /// Ask the outside world for our IP *through the phone's proxy* (not through the TUN).
 fn fetch_ip_via_proxy() -> Option<String> {
+    // the answer travels over plain HTTP: only accept something that really is an IP address
     let ip = proxy_http_get("api.ipify.org", "/")?;
-    if ip.is_empty() || ip.len() > 45 || ip.contains(char::is_whitespace) {
-        None
-    } else {
-        Some(ip)
-    }
+    ip.trim().parse::<std::net::IpAddr>().ok().map(|a| a.to_string())
 }
 
 fn fetch_country_via_proxy() -> Option<String> {
     let body = proxy_http_get("ip-api.com", "/json/?fields=country,countryCode")?;
     let v: serde_json::Value = serde_json::from_str(&body).ok()?;
-    let c = v.get("country")?.as_str()?.to_string();
+    // plain HTTP again: keep it short and free of control characters before it reaches the UI
+    let c: String = v.get("country")?.as_str()?.chars().filter(|ch| !ch.is_control()).take(60).collect();
     if c.is_empty() {
         None
     } else {
