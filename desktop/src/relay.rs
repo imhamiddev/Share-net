@@ -176,7 +176,17 @@ fn udp_associate(mut c: TcpStream, gw: u16, stop: Arc<AtomicBool>) -> io::Result
                     Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
                     Err(_) => break,
                 };
-                *client.lock().unwrap() = Some(from);
+                {
+                    // the first sender owns this association; datagrams from any other local
+                    // program are dropped (they must not steal the replies or inject traffic)
+                    let mut c = client.lock().unwrap();
+                    let first: Option<SocketAddr> = *c;
+                    match first {
+                        None => *c = Some(from),
+                        Some(f) if f != from => continue,
+                        _ => {}
+                    }
+                }
                 if let Some(frame) = socks_to_frame(&buf[..n]) {
                     if g.write_all(&frame).is_err() {
                         break;
