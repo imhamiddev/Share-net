@@ -501,7 +501,7 @@ class MainActivity : Activity() {
     private fun fmt(b: Long): String = when {
         b < 1024 -> "${fa(b)} B"
         b < 1024 * 1024 -> "${fa(b / 1024)} KB"
-        b < 1024L * 1024 * 1024 -> String.format("%.1f MB", b / 1048576.0)
-        else -> String.format("%.2f GB", b / 1073741824.0)
+        b < 1024L * 1024 * 1024 -> String.format(java.util.Locale.US, "%.1f MB", b / 1048576.0)
+        else -> String.format(java.util.Locale.US, "%.2f GB", b / 1073741824.0)
     }
 }
