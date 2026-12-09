@@ -317,9 +317,11 @@ component DiagRow inherits Rectangle {
 component Orb inherits Rectangle {
     in property <bool> on;
     in property <bool> busy;
+    // 1.0 = full size; smaller when the window is short
+    in property <float> k: 1.0;
     callback clicked;
-    width: 264px;
-    height: 264px;
+    width: 264px * root.k;
+    height: 264px * root.k;
 
     property <float> t: animation-tick() / 1s;
     property <float> p1: Math.mod(t, 3.0) / 3.0;
@@ -329,9 +331,9 @@ component Orb inherits Rectangle {
 
     // soft glow behind everything
     Rectangle {
-        width: 264px;
-        height: 264px;
-        border-radius: 132px;
+        width: 264px * root.k;
+        height: 264px * root.k;
+        border-radius: 132px * root.k;
         background: @radial-gradient(circle, #FF7A1A55 0%, #FF7A1A00 72%);
         opacity: root.on ? 1.0 : 0.0;
         animate opacity { duration: 500ms; }
@@ -339,7 +341,7 @@ component Orb inherits Rectangle {
 
     // two slow pulses leaving the button
     Rectangle {
-        width: 168px * (1 + 0.5 * root.p1);
+        width: 168px * root.k * (1 + 0.5 * root.p1);
         height: self.width;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
@@ -348,7 +350,7 @@ component Orb inherits Rectangle {
         border-color: Pal.acc.with-alpha((root.on ? 0.40 : 0.14) * (1 - root.p1));
     }
     Rectangle {
-        width: 168px * (1 + 0.5 * root.p2);
+        width: 168px * root.k * (1 + 0.5 * root.p2);
         height: self.width;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
@@ -359,21 +361,21 @@ component Orb inherits Rectangle {
 
     // outer and middle rings
     Rectangle {
-        width: 212px;
-        height: 212px;
+        width: 212px * root.k;
+        height: 212px * root.k;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        border-radius: 106px;
+        border-radius: 106px * root.k;
         border-width: 1px;
         border-color: Pal.acc.with-alpha(root.on ? 0.30 : 0.12);
         animate border-color { duration: 400ms; }
     }
     Rectangle {
-        width: 186px;
-        height: 186px;
+        width: 186px * root.k;
+        height: 186px * root.k;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        border-radius: 93px;
+        border-radius: 93px * root.k;
         border-width: 1.5px;
         border-color: Pal.acc.with-alpha(root.on ? 0.60 : 0.22);
         background: Pal.acc.with-alpha(root.on ? 0.10 : 0.0);
@@ -382,29 +384,29 @@ component Orb inherits Rectangle {
 
     // the button: dark when off, solid accent when on
     Rectangle {
-        width: 148px;
-        height: 148px;
+        width: 148px * root.k;
+        height: 148px * root.k;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        border-radius: 74px;
+        border-radius: 74px * root.k;
         background: Pal.off-fill;
         border-width: 1px;
         border-color: Pal.orb-border;
     }
     Rectangle {
-        width: 148px;
-        height: 148px;
+        width: 148px * root.k;
+        height: 148px * root.k;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        border-radius: 74px;
+        border-radius: 74px * root.k;
         background: Pal.acc;
         opacity: root.on ? 1.0 : 0.0;
         animate opacity { duration: 450ms; }
     }
 
     Path {
-        width: 62px;
-        height: 62px;
+        width: 62px * root.k;
+        height: 62px * root.k;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         viewbox-width: 24;
@@ -419,8 +421,8 @@ component Orb inherits Rectangle {
 
     // spinner while busy
     Path {
-        width: 264px;
-        height: 264px;
+        width: 264px * root.k;
+        height: 264px * root.k;
         viewbox-width: 264;
         viewbox-height: 264;
         commands: "M " + (132 + 114 * Math.cos(root.a0)) + " " + (132 + 114 * Math.sin(root.a0))
@@ -434,8 +436,8 @@ component Orb inherits Rectangle {
     }
 
     TouchArea {
-        width: 148px;
-        height: 148px;
+        width: 148px * root.k;
+        height: 148px * root.k;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         enabled: !root.busy;
@@ -975,6 +977,7 @@ export component MainWindow inherits Window {
 
                     if root.shown == 0 : VerticalLayout {
                         spacing: 10px;
+                        padding-top: 8px;
                         alignment: start;
 
                         // ---- top bar: logo + theme switch
@@ -1177,6 +1180,7 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             alignment: center;
                             Orb {
+                                k: (root.update-visible || root.phone-outdated || root.kill-active || root.height < 740px) ? 0.7 : 1.0;
                                 on: root.connected;
                                 busy: root.busy;
                                 clicked => { root.orb-clicked(); }
