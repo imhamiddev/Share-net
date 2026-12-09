@@ -20,8 +20,9 @@ object UpdateChecker {
     /** Runs on a background thread; calls [done] (on that thread) only if a newer release exists. */
     fun check(c: Context, done: (UpdateInfo) -> Unit) {
         Thread {
+            var conn: HttpURLConnection? = null
             try {
-                val conn = URL("https://api.github.com/repos/$REPO/releases/latest")
+                conn = URL("https://api.github.com/repos/$REPO/releases/latest")
                     .openConnection() as HttpURLConnection
                 conn.connectTimeout = 8000
                 conn.readTimeout = 8000
@@ -42,6 +43,8 @@ object UpdateChecker {
                 if (apk != null && isNewer(tag, currentVersion(c))) done(UpdateInfo(tag, apk))
             } catch (_: Exception) {
                 // offline or rate-limited: ignore
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
             }
         }.start()
     }
@@ -58,11 +61,12 @@ object UpdateChecker {
     ) {
         Thread {
             var session: PackageInstaller.Session? = null
+            var conn: HttpURLConnection? = null
             val installer = c.packageManager.packageInstaller
             var id = -1
             try {
                 if (!info.apkUrl.startsWith("https://github.com/")) { onError("آدرس دانلود معتبر نیست"); return@Thread }
-                val conn = URL(info.apkUrl).openConnection() as HttpURLConnection
+                conn = URL(info.apkUrl).openConnection() as HttpURLConnection
                 conn.instanceFollowRedirects = true
                 conn.connectTimeout = 15000
                 conn.readTimeout = 30000
@@ -107,6 +111,8 @@ object UpdateChecker {
             } catch (e: Exception) {
                 try { session?.abandon() } catch (_: Exception) {}
                 onError("دانلود نشد، اینترنت رو چک کن و دوباره امتحان کن")
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
             }
         }.start()
     }
