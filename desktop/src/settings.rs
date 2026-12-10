@@ -21,6 +21,8 @@ pub struct Settings {
     pub split_mode: u8,
     /// which way the list works when split tunneling is on: 1 = only these, 2 = all except these
     pub split_pref: u8,
+    /// several phones: keep each site on the same phone (the same IP), instead of the fastest spread
+    pub pool_sticky: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +35,7 @@ impl Default for Settings {
             blocked_apps: Vec::new(),
             split_mode: 0,
             split_pref: 1,
+            pool_sticky: false,
         }
     }
 }

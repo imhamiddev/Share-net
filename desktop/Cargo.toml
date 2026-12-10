@@ -8,7 +8,7 @@ edition = "2021"
 slint = { version = "1", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ureq = "2"
+ureq = { version = "2", features = ["socks-proxy"] }
 # decodes the program icons we extract
 png = "0.17"
 # SHA-256 of the downloaded update installer

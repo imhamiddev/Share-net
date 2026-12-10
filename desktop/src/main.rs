@@ -6,6 +6,8 @@ mod lnk;
 mod relay;
 mod settings;
 mod singbox;
+mod dl;
+mod pool;
 mod tray;
 mod usage;
 mod winfw;
@@ -32,6 +34,32 @@ const UDP_PORT: u16 = 7300;
 const RELAY_PORT: u16 = 1081;
 const PKG: &str = "dev.imhamiddev.sharenet";
 const REPO: &str = "imhamiddev/Share-net";
+
+/// Phones the user switched off in the picker (every other plugged-in phone is used).
+static EXCLUDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The phones of the current connection when more than one is used.
+static POOL: Mutex<Option<Arc<pool::Pool>>> = Mutex::new(None);
+/// local ports of phone number i: its SOCKS proxy and its UDP gateway
+const POOL_SOCKS_BASE: u16 = 11080;
+const POOL_GW_BASE: u16 = 17300;
+
+fn current_pool() -> Option<Arc<pool::Pool>> {
+    POOL.lock().unwrap().clone()
+}
+
+/// The local SOCKS port to use for the PC's own lookups: a working phone of the pool, or the usual one.
+fn primary_port() -> u16 {
+    match current_pool() {
+        Some(p) => p
+            .backends
+            .iter()
+            .find(|b| b.alive.load(Ordering::SeqCst))
+            .or_else(|| p.backends.first())
+            .map(|b| b.socks)
+            .unwrap_or(PORT),
+        None => PORT,
+    }
+}
 
 /// Serial of the phone the user picked (None = no phone chosen yet). Every adb call targets it.
 static SELECTED: Mutex<Option<String>> = Mutex::new(None);
@@ -90,6 +118,8 @@ struct Status {
     /// "device" (phone unplugged) | "phone_stopped" (sharing switched off on the phone) | "tunnel"
     dropped_reason: String,
     kill_active: bool,
+    /// how many phones carry the connection (0 = not connected)
+    pool_size: usize,
 }
 
 struct ConnectInfo {
@@ -108,6 +138,39 @@ struct ConnectInfo {
 struct PhoneStats {
     up: u64,
     down: u64,
+}
+
+/// Adds up the byte counters of every phone of the connection into one steadily growing total
+/// (a phone that leaves or restarts never makes the total jump).
+#[derive(Default)]
+struct StatsAcc {
+    ports: std::collections::HashMap<u16, (u64, u64)>,
+    up: u64,
+    down: u64,
+}
+
+impl StatsAcc {
+    fn sample(&mut self) -> Option<PhoneStats> {
+        let ports: Vec<u16> = match current_pool() {
+            Some(p) => p.backends.iter().filter(|b| b.alive.load(Ordering::SeqCst)).map(|b| b.socks).collect(),
+            None => vec![PORT],
+        };
+        let mut any = false;
+        for port in ports {
+            if let Some(p) = fetch_stats_port(port) {
+                any = true;
+                let (pu, pd) = self.ports.get(&port).copied().unwrap_or((0, 0));
+                self.up += if p.up >= pu { p.up - pu } else { p.up };
+                self.down += if p.down >= pd { p.down - pd } else { p.down };
+                self.ports.insert(port, (p.up, p.down));
+            }
+        }
+        if any {
+            Some(PhoneStats { up: self.up, down: self.down })
+        } else {
+            None
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -141,12 +204,21 @@ fn find_tool(name: &str) -> Result<PathBuf, String> {
 }
 
 fn adb(args: &[&str]) -> Result<String, String> {
+    let sel = SELECTED.lock().unwrap().clone();
+    adb_with(sel, args)
+}
+
+/// Run adb against one particular phone.
+fn adb_on(serial: &str, args: &[&str]) -> Result<String, String> {
+    adb_with(Some(serial.to_string()), args)
+}
+
+fn adb_with(sel: Option<String>, args: &[&str]) -> Result<String, String> {
     let exe = find_tool("adb.exe")?;
     let mut c = Command::new(exe);
     hide(&mut c);
     let first = args.first().copied().unwrap_or("");
     if !matches!(first, "devices" | "start-server" | "kill-server") {
-        let sel = SELECTED.lock().unwrap().clone();
         if let Some(s) = sel {
             c.args(["-s", s.as_str()]);
         }
@@ -206,16 +278,52 @@ fn scan_devices() -> Scan {
     Scan { ready, unauthorized }
 }
 
+/// The phones that take part in the next connection: every ready phone the user did not switch off.
+fn chosen_set(ready: &[Dev]) -> Vec<Dev> {
+    let ex = EXCLUDED.lock().unwrap().clone();
+    let v: Vec<Dev> = ready.iter().filter(|d| !ex.contains(&d.serial)).cloned().collect();
+    if v.is_empty() {
+        ready.first().cloned().into_iter().collect()
+    } else {
+        v
+    }
+}
+
 /// (state, the phone in use, every ready phone). While a connection is up we never switch phones:
 /// if the chosen one disappears, the state is not "ready" even when another phone is plugged in.
+/// With several phones the link lives as long as at least one of them is plugged in.
 fn device_status(connected: bool) -> (String, Option<Dev>, Vec<Dev>) {
     let scan = scan_devices();
+    if let Some(p) = current_pool() {
+        for b in &p.backends {
+            if !scan.ready.iter().any(|d| d.serial == b.serial) {
+                b.alive.store(false, Ordering::SeqCst);
+            }
+        }
+        let chosen = scan
+            .ready
+            .iter()
+            .find(|d| p.backends.iter().any(|b| b.serial == d.serial))
+            .cloned();
+        if let Some(d) = &chosen {
+            *SELECTED.lock().unwrap() = Some(d.serial.clone());
+        }
+        let ds = if chosen.is_some() {
+            "ready"
+        } else if scan.unauthorized {
+            "unauthorized"
+        } else {
+            "no_device"
+        };
+        return (ds.to_string(), chosen, scan.ready);
+    }
     let sel = SELECTED.lock().unwrap().clone();
     let mut chosen = sel
         .as_ref()
         .and_then(|s| scan.ready.iter().find(|d| &d.serial == s).cloned());
-    if chosen.is_none() && !connected {
-        chosen = scan.ready.first().cloned();
+    if !connected {
+        // the first phone that is switched on in the picker is the "main" one
+        chosen = chosen_set(&scan.ready).into_iter().next();
         *SELECTED.lock().unwrap() = chosen.as_ref().map(|d| d.serial.clone());
     }
     let ds = if chosen.is_some() {
@@ -228,8 +336,9 @@ fn device_status(connected: bool) -> (String, Option<Dev>, Vec<Dev>) {
     (ds.to_string(), chosen, scan.ready)
 }
 
-fn socks_probe() -> bool {
-    let addr: SocketAddr = ([127, 0, 0, 1], PORT).into();
+/// Does the phone behind this local port answer as a SOCKS5 proxy?
+fn socks_probe_port(port: u16) -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else {
         return false;
     };
@@ -241,9 +350,33 @@ fn socks_probe() -> bool {
     s.read_exact(&mut b).is_ok() && b == [5, 0]
 }
 
-/// Does the phone's UDP gateway answer a keep-alive frame?
+fn socks_probe() -> bool {
+    match current_pool() {
+        Some(p) => {
+            // every phone is checked: one that answers again is let back in, one that does not is skipped
+            for b in &p.backends {
+                let mut ok = socks_probe_port(b.socks);
+                if !ok {
+                    // a phone that was unplugged and plugged back lost its adb forwards: put them back
+                    let _ = adb_on(&b.serial, &["forward", &format!("tcp:{}", b.socks), &format!("tcp:{PORT}")]);
+                    let _ = adb_on(&b.serial, &["forward", &format!("tcp:{}", b.gw), &format!("tcp:{UDP_PORT}")]);
+                    ok = socks_probe_port(b.socks);
+                }
+                b.alive.store(ok, Ordering::SeqCst);
+            }
+            p.alive_count() > 0
+        }
+        None => socks_probe_port(PORT),
+    }
+}
+
 fn udpgw_probe() -> bool {
-    let addr: SocketAddr = ([127, 0, 0, 1], UDP_PORT).into();
+    udpgw_probe_port(UDP_PORT)
+}
+
+/// Does a phone's UDP gateway answer a keep-alive frame?
+fn udpgw_probe_port(port: u16) -> bool {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else {
         return false;
     };
@@ -258,7 +391,11 @@ fn udpgw_probe() -> bool {
 
 /// Byte counters from the phone (private SOCKS command 0x80). None on an old phone app.
 fn fetch_stats() -> Option<PhoneStats> {
-    let addr: SocketAddr = ([127, 0, 0, 1], PORT).into();
+    fetch_stats_port(primary_port())
+}
+
+fn fetch_stats_port(port: u16) -> Option<PhoneStats> {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).ok()?;
     s.set_read_timeout(Some(Duration::from_millis(1500))).ok()?;
     s.write_all(&[5, 1, 0]).ok()?;
@@ -281,7 +418,7 @@ fn fetch_stats() -> Option<PhoneStats> {
 
 /// Plain-HTTP GET *through the phone's proxy* (not through the TUN). Returns the body.
 fn proxy_http_get(host: &str, path: &str) -> Option<String> {
-    let addr: SocketAddr = ([127, 0, 0, 1], PORT).into();
+    let addr: SocketAddr = ([127, 0, 0, 1], primary_port()).into();
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(8))).ok()?;
     s.set_write_timeout(Some(Duration::from_secs(8))).ok()?;
@@ -513,6 +650,14 @@ fn remove_forwards() {
     for p in [PORT, UDP_PORT] {
         let _ = adb(&["forward", "--remove", &format!("tcp:{p}")]);
     }
+    // the phones of a multi-phone connection
+    if let Some(pool) = POOL.lock().unwrap().take() {
+        for b in &pool.backends {
+            for p in [b.socks, b.gw] {
+                let _ = adb_on(&b.serial, &["forward", "--remove", &format!("tcp:{p}")]);
+            }
+        }
+    }
 }
 
 /// The version name of the ShareNet app on the phone (e.g. "1.1.0"), if adb can tell.
@@ -593,6 +738,7 @@ fn status(st: &AppState) -> Status {
         dropped,
         dropped_reason,
         kill_active: st.killed.load(Ordering::SeqCst),
+        pool_size: current_pool().map(|p| p.alive_count()).unwrap_or(0),
     }
 }
 
@@ -626,9 +772,9 @@ fn spawn_tunnel(t2p: &Path, udp: bool) -> Result<Child, String> {
 }
 
 /// Split-tunnel engine: our relay in front of the phone + sing-box deciding per program.
-fn start_split(st: &AppState, cfg: &Settings) -> Result<Child, String> {
+fn start_split(st: &AppState, cfg: &Settings, pool: Arc<pool::Pool>) -> Result<Child, String> {
     let sb = find_tool("sing-box.exe")?;
-    let relay = relay::Relay::start(RELAY_PORT, PORT, UDP_PORT)
+    let relay = relay::Relay::start(RELAY_PORT, pool)
         .map_err(|e| format!("پورت {RELAY_PORT} آزاد نیست ({e}). برنامه دیگه‌ای ازش استفاده می‌کنه؟"))?;
     *st.relay.lock().unwrap() = Some(relay);
 
@@ -636,7 +782,10 @@ fn start_split(st: &AppState, cfg: &Settings) -> Result<Child, String> {
     let _ = std::fs::create_dir_all(&dir);
     let cfg_path = dir.join("singbox.json");
     let log_path = dir.join("singbox.log");
-    std::fs::write(&cfg_path, singbox::config(cfg.split_mode, &cfg.blocked_apps, RELAY_PORT))
+    // without a program list "split_mode 2" simply means: everything goes through the phones
+    let (mode, apps): (u8, Vec<String>) =
+        if matches!(cfg.split_mode, 1 | 2) { (cfg.split_mode, cfg.blocked_apps.clone()) } else { (2, Vec::new()) };
+    std::fs::write(&cfg_path, singbox::config(mode, &apps, RELAY_PORT))
         .map_err(|e| format!("ساخت فایل تنظیمات ناموفق بود: {e}"))?;
     let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
@@ -700,6 +849,108 @@ fn connect(st: &AppState) -> Result<ConnectInfo, String> {
     res
 }
 
+/// Connect through several phones at once. Each phone gets its own local ports; one relay in
+/// front of them hands every new connection to the phone with the fewest open connections.
+fn connect_pool(st: &AppState, cfg: &Settings, set: Vec<Dev>) -> Result<ConnectInfo, String> {
+    let set: Vec<Dev> = set.into_iter().take(8).collect();
+    // prepare every phone at the same time (forward, start the app, wait for its proxy)
+    let results: Vec<Option<(pool::Backend, bool, bool)>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = set
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                sc.spawn(move || {
+                    let installed = adb_on(&d.serial, &["shell", "pm", "path", PKG])
+                        .map(|o| o.contains("package:"))
+                        .unwrap_or(false);
+                    if !installed {
+                        return None;
+                    }
+                    let sp = POOL_SOCKS_BASE + i as u16;
+                    let gp = POOL_GW_BASE + i as u16;
+                    adb_on(&d.serial, &["forward", &format!("tcp:{sp}"), &format!("tcp:{PORT}")]).ok()?;
+                    if cfg.udp {
+                        let _ = adb_on(&d.serial, &["forward", &format!("tcp:{gp}"), &format!("tcp:{UDP_PORT}")]);
+                    }
+                    let _ = adb_on(&d.serial, &[
+                        "shell", "am", "start", "-n", &format!("{PKG}/.MainActivity"),
+                        "--ez", "autostart", "true",
+                    ]);
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    let mut up = false;
+                    while Instant::now() < deadline {
+                        if socks_probe_port(sp) {
+                            up = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    if !up {
+                        return None;
+                    }
+                    let mut udp_ok = false;
+                    if cfg.udp {
+                        for _ in 0..6 {
+                            if udpgw_probe_port(gp) {
+                                udp_ok = true;
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
+                    }
+                    let outdated = fetch_stats_port(sp).is_none();
+                    Some((pool::Backend::new(&d.serial, &d.name, sp, gp, udp_ok), udp_ok, outdated))
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+
+    let mut backends: Vec<pool::Backend> = Vec::new();
+    let mut udp_any = false;
+    let mut phone_outdated = false;
+    for r in results.into_iter().flatten() {
+        udp_any |= r.1;
+        phone_outdated |= r.2;
+        backends.push(r.0);
+    }
+    if backends.is_empty() {
+        return Err("هیچ‌کدوم از گوشی‌ها آماده نشدن. اپ ShareNet نصب باشه و USB debugging روشن".into());
+    }
+    let pool = pool::Pool::new(backends, cfg.pool_sticky);
+    *POOL.lock().unwrap() = Some(pool.clone());
+
+    let child = start_split(st, cfg, pool)?;
+    *st.tunnel.lock().unwrap() = Some(child);
+    st.expected.store(true, Ordering::SeqCst);
+
+    if cfg.split_mode == 3 && !cfg.blocked_apps.is_empty() {
+        winfw::block_apps(&cfg.blocked_apps);
+    }
+
+    let mut ip = None;
+    for _ in 0..4 {
+        ip = fetch_ip_via_proxy();
+        if ip.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(700));
+    }
+    let (country, country_code) = match if ip.is_some() { fetch_country_via_proxy() } else { None } {
+        Some((n, c)) => (Some(n), Some(c)),
+        None => (None, None),
+    };
+    usage::new_session();
+    Ok(ConnectInfo {
+        phone_outdated,
+        pc_outdated: false,
+        ip,
+        country,
+        country_code,
+        udp: if cfg.udp { Some(udp_any) } else { None },
+    })
+}
+
 fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
     kill_tunnel(st);
     st.expected.store(false, Ordering::SeqCst);
@@ -722,6 +973,15 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
         "unauthorized" => return Err("روی گوشی پیام «Allow USB debugging» را تایید کنید".into()),
         "ready" => {}
         _ => return Err("گوشی پیدا نشد. اول کابل USB و بعد USB debugging رو بررسی کن".into()),
+    }
+
+    // several phones switched on in the picker: connect them all and spread the traffic
+    {
+        let (_, _, ready) = device_status(false);
+        let set = chosen_set(&ready);
+        if set.len() >= 2 {
+            return connect_pool(st, &cfg, set);
+        }
     }
 
     if !app_installed_on_phone() {
@@ -759,7 +1019,7 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
     }
 
     let child = if split {
-        start_split(st, &cfg)?
+        start_split(st, &cfg, pool::Pool::single(PORT, UDP_PORT))?
     } else {
         let t2p = find_tool("tun2proxy-bin.exe")?;
         let mut child = spawn_tunnel(&t2p, udp_ok)?;
@@ -811,6 +1071,16 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
 
 /// Tell the phone app to stop sharing (so "disconnect" on the PC also switches the phone off).
 fn stop_phone() {
+    if let Some(pool) = current_pool() {
+        for b in &pool.backends {
+            let _ = adb_on(&b.serial, &[
+                "shell", "am", "broadcast",
+                "-n", &format!("{PKG}/.StopReceiver"),
+                "-a", &format!("{PKG}.STOP"),
+            ]);
+        }
+        return;
+    }
     let _ = adb(&[
         "shell", "am", "broadcast",
         "-n", &format!("{PKG}/.StopReceiver"),
@@ -821,6 +1091,9 @@ fn stop_phone() {
 /// The user (or a limit) ends the connection on purpose: nothing may stay blocked afterwards,
 /// not even by the kill switch.
 fn full_disconnect(st: &AppState) {
+    if let Some(j) = DL_JOB.lock().unwrap().as_ref() {
+        j.cancel();
+    }
     usage::save(); // write the statistics down before anything is torn down
     st.expected.store(false, Ordering::SeqCst);
     kill_tunnel(st);
@@ -1270,6 +1543,92 @@ fn fmt_bytes(n: u64) -> String {
     }
 }
 
+/// The multi-phone download in progress (or the last one).
+static DL_JOB: Mutex<Option<Arc<dl::Job>>> = Mutex::new(None);
+
+struct DlUi {
+    state: i32,
+    file: String,
+    progress: f32,
+    size: String,
+    speed: String,
+    error: String,
+    phones: Vec<(String, String, f32)>,
+}
+
+fn apply_dl(ui: &MainWindow, d: DlUi) {
+    ui.set_dl_state(d.state);
+    ui.set_dl_file(d.file.into());
+    ui.set_dl_progress(d.progress);
+    ui.set_dl_size(d.size.into());
+    ui.set_dl_speed(d.speed.into());
+    ui.set_dl_error(d.error.into());
+    let items: Vec<DlPhone> = d
+        .phones
+        .into_iter()
+        .map(|(name, speed, frac)| DlPhone { name: name.into(), speed: speed.into(), frac })
+        .collect();
+    ui.set_dl_phones(ModelRc::new(VecModel::from(items)));
+}
+
+/// Once a second: how far the download is and how fast every phone delivers.
+fn watch_dl(weak: Weak<MainWindow>, job: Arc<dl::Job>) {
+    std::thread::spawn(move || {
+        let mut prev: Vec<u64> = vec![0; job.phones.len()];
+        let mut last_done = 0u64;
+        let mut smooth = 0.0f64;
+        let mut smooth_ph: Vec<f64> = vec![0.0; job.phones.len()];
+        let mut t = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(1000));
+            let st = job.state.load(Ordering::SeqCst);
+            let now = Instant::now();
+            let dt = now.duration_since(t).as_secs_f64().max(0.2);
+            t = now;
+            let done = job.done.load(Ordering::SeqCst);
+            let total = job.total.load(Ordering::SeqCst);
+            let inst = done.saturating_sub(last_done) as f64 / dt;
+            last_done = done;
+            smooth = if smooth == 0.0 { inst } else { smooth * 0.6 + inst * 0.4 };
+            let mut rates: Vec<f64> = Vec::new();
+            for (i, p) in job.phones.iter().enumerate() {
+                let b = p.bytes.load(Ordering::SeqCst);
+                let r = b.saturating_sub(prev[i]) as f64 / dt;
+                prev[i] = b;
+                smooth_ph[i] = if smooth_ph[i] == 0.0 { r } else { smooth_ph[i] * 0.6 + r * 0.4 };
+                rates.push(smooth_ph[i]);
+            }
+            let fastest = rates.iter().cloned().fold(0.0f64, f64::max).max(1.0);
+            let finished = st == dl::DONE || st == dl::FAILED || st == dl::CANCELLED;
+            let ui_state = match st {
+                dl::DONE => 2,
+                dl::FAILED => 3,
+                dl::CANCELLED => 4,
+                _ => 1,
+            };
+            let d = DlUi {
+                state: ui_state,
+                file: job.file_name.lock().unwrap().clone(),
+                progress: if total > 0 { (done as f64 / total as f64) as f32 } else { 0.0 },
+                size: if total > 0 { format!("{} / {}", fmt_bytes(done), fmt_bytes(total)) } else { fmt_bytes(done) },
+                speed: if finished { String::new() } else { fmt_rate(smooth) },
+                error: if st == dl::CANCELLED { "دانلود لغو شد".to_string() } else { job.error.lock().unwrap().clone() },
+                phones: job
+                    .phones
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.name.clone(), if finished { fmt_bytes(p.bytes.load(Ordering::SeqCst)) } else { fmt_rate(rates[i]) }, (rates[i] / fastest) as f32))
+                    .collect(),
+            };
+            let w = weak.clone();
+            let _ = w.upgrade_in_event_loop(move |ui| apply_dl(&ui, d));
+            if finished {
+                break;
+            }
+        }
+    });
+}
+
 fn fmt_rate(bytes_per_sec: f64) -> String {
     format!("{}/s", fmt_bytes(bytes_per_sec as u64))
 }
@@ -1292,6 +1651,7 @@ fn file_name(p: &str) -> String {
 fn sync_settings_ui(ui: &MainWindow, s: &Settings) {
     ui.set_kill_switch(s.kill_switch);
     ui.set_udp_on(s.udp);
+    ui.set_pool_sticky(s.pool_sticky);
     ui.set_split_on(s.split_mode == 1 || s.split_mode == 2);
     ui.set_split_mode(s.split_pref as i32);
     ui.set_split_desc(settings::split_mode_desc(if s.split_mode == 0 { 0 } else { s.split_pref }).into());
@@ -1401,11 +1761,15 @@ fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
     ui.set_dev_ok(s.device_state == "ready");
     ui.set_kill_active(s.kill_active);
 
-    let sel = SELECTED.lock().unwrap().clone();
+    // a phone is "on" when it takes part in the next (or the current) connection
+    let in_use: Vec<String> = match current_pool() {
+        Some(p) => p.backends.iter().map(|b| b.serial.clone()).collect(),
+        None => chosen_set(&s.devices).into_iter().map(|d| d.serial).collect(),
+    };
     let chips: Vec<DeviceItem> = s
         .devices
         .iter()
-        .map(|d| DeviceItem { name: d.name.clone().into(), selected: Some(&d.serial) == sel.as_ref() })
+        .map(|d| DeviceItem { name: d.name.clone().into(), selected: in_use.contains(&d.serial) })
         .collect();
     ui.set_devices(ModelRc::new(VecModel::from(chips)));
 
@@ -1435,6 +1799,7 @@ fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
         }
         ui.set_phone_text(
             match &s.device {
+                _ if s.pool_size > 1 => format!("وصله: {} گوشی با هم", s.pool_size),
                 Some(d) => format!("وصله: {d}"),
                 None => "وصله".to_string(),
             }
@@ -1859,10 +2224,12 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
         let mut warned = false;
         let mut last_tick: Option<Instant> = None;
         let mut sec_acc = 0.0f64;
+        let mut acc = StatsAcc::default();
         loop {
             std::thread::sleep(Duration::from_secs(1));
             if !tunnel_alive(&sh.st) {
                 usage::save();
+                acc = StatsAcc::default();
                 last_tick = None;
                 sec_acc = 0.0;
                 if last.is_some() {
@@ -1888,7 +2255,7 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
             let whole = sec_acc.floor();
             sec_acc -= whole;
             usage::add(0, 0, whole as u64);
-            let Some(p) = fetch_stats() else { continue };
+            let Some(p) = acc.sample() else { continue };
             let now = Instant::now();
             let (du, dd, up_rate, down_rate) = match last {
                 Some((t, u, d)) if p.up >= u && p.down >= d => {
@@ -2285,7 +2652,19 @@ fn main() {
             }
             let devs = sh.devs.lock().unwrap().clone();
             let Some(d) = devs.get(i as usize) else { return };
-            *SELECTED.lock().unwrap() = Some(d.serial.clone());
+            {
+                // tap = switch this phone on or off (at least one stays on)
+                let mut ex = EXCLUDED.lock().unwrap();
+                if let Some(pos) = ex.iter().position(|x| x == &d.serial) {
+                    ex.remove(pos);
+                } else {
+                    let others = devs.iter().filter(|x| x.serial != d.serial && !ex.contains(&x.serial)).count();
+                    if others == 0 {
+                        return;
+                    }
+                    ex.push(d.serial.clone());
+                }
+            }
             let weak = weak.clone();
             let sh = sh.clone();
             std::thread::spawn(move || {
@@ -2372,6 +2751,67 @@ fn main() {
     });
 
     // ---- back from diagnostics / settings
+    ui.on_sticky_toggled({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |v| {
+            let snap = update_settings(&sh, |s| s.pool_sticky = v);
+            sync_settings_ui(&weak.unwrap(), &snap);
+        }
+    });
+    ui.on_dl_start({
+        let weak = ui.as_weak();
+        move |url| {
+            let ui = weak.unwrap();
+            if let Some(j) = DL_JOB.lock().unwrap().as_ref() {
+                let st = j.state.load(Ordering::SeqCst);
+                if st == dl::STARTING || st == dl::RUNNING {
+                    return;
+                }
+            }
+            if !ui.get_connected() {
+                return;
+            }
+            // every phone of the connection (or the one phone)
+            let phones: Vec<(String, u16)> = match current_pool() {
+                Some(p) => p
+                    .backends
+                    .iter()
+                    .filter(|b| b.alive.load(Ordering::SeqCst))
+                    .map(|b| (b.name.clone(), b.socks))
+                    .collect(),
+                None => vec![("گوشی".to_string(), PORT)],
+            };
+            let job = dl::start(url.to_string(), phones);
+            *DL_JOB.lock().unwrap() = Some(job.clone());
+            apply_dl(
+                &ui,
+                DlUi {
+                    state: 1,
+                    file: String::new(),
+                    progress: 0.0,
+                    size: String::new(),
+                    speed: String::new(),
+                    error: String::new(),
+                    phones: job.phones.iter().map(|p| (p.name.clone(), String::new(), 0.0)).collect(),
+                },
+            );
+            watch_dl(weak.clone(), job);
+        }
+    });
+    ui.on_dl_cancel(|| {
+        if let Some(j) = DL_JOB.lock().unwrap().as_ref() {
+            j.cancel();
+        }
+    });
+    ui.on_dl_open_folder(|| {
+        let path = DL_JOB.lock().unwrap().as_ref().map(|j| j.path.lock().unwrap().clone());
+        if let Some(p) = path {
+            let mut c = Command::new("explorer");
+            c.arg(format!("/select,{}", p.display()));
+            let _ = c.spawn();
+        }
+    });
     ui.on_open_link(|url| {
         // only the project's own pages can be opened from here
         let url = url.to_string();

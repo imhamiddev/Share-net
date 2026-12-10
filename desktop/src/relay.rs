@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::pool::Pool;
+
 const FLAG_KEEPALIVE: u8 = 0x01;
 const FLAG_DATA: u8 = 0x02;
 /// one UDP flow per association: every destination shares one socket on the phone (full cone)
@@ -23,8 +25,8 @@ pub struct Relay {
 }
 
 impl Relay {
-    /// Listen on 127.0.0.1:`listen_port`; the phone's proxy is on `phone_port`, its UDP gateway on `gw_port`.
-    pub fn start(listen_port: u16, phone_port: u16, gw_port: u16) -> io::Result<Relay> {
+    /// Listen on 127.0.0.1:`listen_port` and spread the connections over the phones of `pool`.
+    pub fn start(listen_port: u16, pool: Arc<Pool>) -> io::Result<Relay> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, listen_port))?;
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -34,8 +36,9 @@ impl Relay {
                 match listener.accept() {
                     Ok((c, _)) => {
                         let st2 = st.clone();
+                        let pool2 = pool.clone();
                         std::thread::spawn(move || {
-                            let _ = handle(c, phone_port, gw_port, st2);
+                            let _ = handle(c, pool2, st2);
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -77,7 +80,7 @@ fn read_addr(s: &mut impl Read, atyp: u8) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn handle(mut c: TcpStream, phone: u16, gw: u16, stop: Arc<AtomicBool>) -> io::Result<()> {
+fn handle(mut c: TcpStream, pool: Arc<Pool>, stop: Arc<AtomicBool>) -> io::Result<()> {
     c.set_nonblocking(false)?;
     c.set_nodelay(true)?;
     c.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -95,29 +98,53 @@ fn handle(mut c: TcpStream, phone: u16, gw: u16, stop: Arc<AtomicBool>) -> io::R
     c.read_exact(&mut head)?;
     let addr = read_addr(&mut c, head[3])?;
     match head[1] {
-        1 => tcp_connect(c, phone, head, &addr),
-        3 => udp_associate(c, gw, stop),
+        1 => tcp_connect(c, &pool, head, &addr),
+        3 => udp_associate(c, &pool, stop),
         _ => c.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]),
     }
 }
 
-fn fail(c: &mut TcpStream) -> io::Result<()> {
-    c.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0])
-}
-
-fn tcp_connect(mut c: TcpStream, phone: u16, head: [u8; 4], addr: &[u8]) -> io::Result<()> {
-    let mut p = match TcpStream::connect_timeout(&local(phone), Duration::from_secs(3)) {
-        Ok(p) => p,
-        Err(_) => return fail(&mut c),
-    };
+/// Connect to one phone's SOCKS5 proxy and finish the greeting.
+fn open_socks(port: u16) -> io::Result<TcpStream> {
+    let mut p = TcpStream::connect_timeout(&local(port), Duration::from_secs(3))?;
     p.set_nodelay(true)?;
     p.set_read_timeout(Some(Duration::from_secs(20)))?;
     p.write_all(&[5, 1, 0])?;
     let mut g = [0u8; 2];
     p.read_exact(&mut g)?;
     if g != [5, 0] {
-        return fail(&mut c);
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad greeting"));
     }
+    Ok(p)
+}
+
+fn fail(c: &mut TcpStream) -> io::Result<()> {
+    c.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0])
+}
+
+fn tcp_connect(mut c: TcpStream, pool: &Pool, head: [u8; 4], addr: &[u8]) -> io::Result<()> {
+    // try the phones one after the other: a phone that does not answer is marked dead and skipped
+    let mut skip: Vec<usize> = Vec::new();
+    let (mut p, _lease) = loop {
+        let key = &addr[..addr.len().saturating_sub(2)]; // the site, without the port
+        let Some(lease) = pool.pick(Some(key), false, &skip) else {
+            return fail(&mut c);
+        };
+        let idx = pool.index_of(lease.backend()).unwrap_or(0);
+        let port = lease.backend().socks;
+        match open_socks(port) {
+            Ok(p) => break (p, lease),
+            Err(_) => {
+                if pool.backends.len() > 1 {
+                    lease.backend().alive.store(false, Ordering::SeqCst);
+                }
+                skip.push(idx);
+                if skip.len() >= pool.backends.len() {
+                    return fail(&mut c);
+                }
+            }
+        }
+    };
     p.write_all(&head)?;
     p.write_all(addr)?;
     let mut rh = [0u8; 4];
@@ -149,13 +176,26 @@ fn pipe(a: TcpStream, b: TcpStream) {
     let _ = t.join();
 }
 
-fn udp_associate(mut c: TcpStream, gw: u16, stop: Arc<AtomicBool>) -> io::Result<()> {
+fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Result<()> {
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     udp.set_read_timeout(Some(Duration::from_millis(400)))?;
     let port = udp.local_addr()?.port();
-    let gwc = match TcpStream::connect_timeout(&local(gw), Duration::from_secs(3)) {
-        Ok(g) => g,
-        Err(_) => return fail(&mut c),
+    // the whole association stays on one phone (one UDP "flow" per phone)
+    let mut skip: Vec<usize> = Vec::new();
+    let (gwc, _lease) = loop {
+        let Some(lease) = pool.pick(None, true, &skip) else {
+            return fail(&mut c);
+        };
+        let idx = pool.index_of(lease.backend()).unwrap_or(0);
+        match TcpStream::connect_timeout(&local(lease.backend().gw), Duration::from_secs(3)) {
+            Ok(g) => break (g, lease),
+            Err(_) => {
+                skip.push(idx);
+                if skip.len() >= pool.backends.len() {
+                    return fail(&mut c);
+                }
+            }
+        }
     };
     gwc.set_nodelay(true)?;
     c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, (port >> 8) as u8, port as u8])?;
@@ -281,4 +321,125 @@ fn frame_to_socks(p: &[u8]) -> Option<Vec<u8>> {
     d.extend_from_slice(&[0, 0, 0]);
     d.extend_from_slice(&p[3..]);
     Some(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dl::tests::fake_phone;
+    use crate::pool::{Backend, Pool};
+    use std::sync::atomic::AtomicU64;
+
+    fn web() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut c = c;
+                    let mut b = [0u8; 1024];
+                    let _ = c.read(&mut b);
+                    let _ = c.write_all(b"hello");
+                    std::thread::sleep(Duration::from_millis(1500));
+                });
+            }
+        });
+        port
+    }
+
+    /// Open a SOCKS5 CONNECT to 127.0.0.1:`target` through the relay and keep the socket.
+    fn through(relay: u16, target: u16, host: Option<&str>) -> Option<TcpStream> {
+        let mut s = TcpStream::connect(("127.0.0.1", relay)).ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        s.write_all(&[5, 1, 0]).ok()?;
+        let mut g = [0u8; 2];
+        s.read_exact(&mut g).ok()?;
+        let mut req = vec![5, 1, 0];
+        match host {
+            Some(h) => {
+                req.push(3);
+                req.push(h.len() as u8);
+                req.extend_from_slice(h.as_bytes());
+            }
+            None => {
+                req.push(1);
+                req.extend_from_slice(&[127, 0, 0, 1]);
+            }
+        }
+        req.extend_from_slice(&target.to_be_bytes());
+        s.write_all(&req).ok()?;
+        let mut r = [0u8; 10];
+        s.read_exact(&mut r).ok()?;
+        if r[1] != 0 {
+            return None;
+        }
+        Some(s)
+    }
+
+    fn start(n: usize, sticky: bool) -> (u16, Arc<Pool>, Vec<Arc<AtomicU64>>, Relay) {
+        let carried: Vec<Arc<AtomicU64>> = (0..n).map(|_| Arc::new(AtomicU64::new(0))).collect();
+        let backends: Vec<Backend> = carried
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Backend::new(&format!("s{i}"), &format!("p{i}"), fake_phone(c.clone()), 0, false))
+            .collect();
+        let pool = Pool::new(backends, sticky);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let relay = Relay::start(port, pool.clone()).unwrap();
+        (port, pool, carried, relay)
+    }
+
+    #[test]
+    fn connections_are_spread_evenly() {
+        let (rp, pool, _, relay) = start(3, false);
+        let w = web();
+        let held: Vec<TcpStream> = (0..30).filter_map(|_| through(rp, w, None)).collect();
+        assert_eq!(held.len(), 30);
+        let loads: Vec<usize> = pool.backends.iter().map(|b| b.active.load(Ordering::SeqCst)).collect();
+        assert_eq!(loads.iter().sum::<usize>(), 30);
+        for l in &loads {
+            assert_eq!(*l, 10, "uneven spread: {loads:?}");
+        }
+        relay.stop();
+    }
+
+    #[test]
+    fn sticky_keeps_a_site_on_one_phone() {
+        let (rp, pool, _, relay) = start(3, true);
+        let w = web();
+        let held: Vec<TcpStream> = (0..12).filter_map(|_| through(rp, w, Some("localhost"))).collect();
+        assert_eq!(held.len(), 12);
+        let loads: Vec<usize> = pool.backends.iter().map(|b| b.active.load(Ordering::SeqCst)).collect();
+        assert_eq!(loads.iter().filter(|l| **l == 12).count(), 1, "not sticky: {loads:?}");
+        relay.stop();
+    }
+
+    #[test]
+    fn a_dead_phone_is_skipped() {
+        let (rp, pool, _, relay) = start(3, false);
+        // phone 1 stops answering: point it at a closed port
+        let dead = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut backends: Vec<Backend> = Vec::new();
+        for (i, b) in pool.backends.iter().enumerate() {
+            backends.push(Backend::new(&b.serial, &b.name, if i == 1 { dead } else { b.socks }, 0, false));
+        }
+        relay.stop();
+        let pool2 = Pool::new(backends, false);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = l.local_addr().unwrap().port();
+        drop(l);
+        let relay2 = Relay::start(port2, pool2.clone()).unwrap();
+        let w = web();
+        let held: Vec<TcpStream> = (0..12).filter_map(|_| through(port2, w, None)).collect();
+        let _ = rp;
+        assert_eq!(held.len(), 12, "connections must still work with one dead phone");
+        assert!(!pool2.backends[1].alive.load(Ordering::SeqCst), "the dead phone should be marked");
+        assert_eq!(pool2.backends[1].active.load(Ordering::SeqCst), 0);
+        relay2.stop();
+    }
 }
