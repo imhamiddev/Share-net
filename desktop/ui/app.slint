@@ -491,9 +491,10 @@ component Spinner inherits Path {
 }
 
 component Page inherits HorizontalLayout {
-    alignment: stretch;
+    alignment: center;
     VerticalLayout {
         horizontal-stretch: 1;
+        max-width: 640px;
         padding-top: 4px;
         spacing: 8px;
         @children
@@ -531,35 +532,34 @@ component NavItem inherits Rectangle {
     in property <string> label;
     in property <bool> active;
     callback clicked;
-    height: 48px;
-    width: root.active ? 124px : 48px;
-    border-radius: 24px;
-    background: root.active ? Pal.acc : (ta.has-hover ? Pal.soft : transparent);
-    animate width { duration: 220ms; easing: ease-in-out; }
+    height: 64px;
+    border-radius: 20px;
+    background: root.active ? Pal.acc.with-alpha(0.15) : (ta.has-hover ? Pal.soft : transparent);
     animate background { duration: 160ms; }
-    clip: true;
-    HorizontalLayout {
+    VerticalLayout {
         alignment: center;
-        spacing: 7px;
-        Path {
-            width: 22px;
-            height: 22px;
-            y: (parent.height - self.height) / 2;
-            viewbox-width: 24;
-            viewbox-height: 24;
-            commands: root.icon;
-            stroke: root.active ? Pal.on-acc : Pal.mute;
-            stroke-width: 2px;
-            stroke-line-cap: round;
-            stroke-line-join: round;
-            fill: transparent;
+        spacing: 5px;
+        HorizontalLayout {
+            alignment: center;
+            Path {
+                width: 24px;
+                height: 24px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                commands: root.icon;
+                stroke: root.active ? Pal.acc : Pal.mute;
+                stroke-width: 1.9px;
+                stroke-line-cap: round;
+                stroke-line-join: round;
+                fill: transparent;
+            }
         }
-        if root.active : Text {
+        Text {
             text: "\u{200F}" + root.label;
-            font-size: 13px;
+            font-size: 11px;
             font-weight: 700;
-            color: Pal.on-acc;
-            vertical-alignment: center;
+            color: root.active ? Pal.lo : Pal.mute;
+            horizontal-alignment: center;
         }
     }
     ta := TouchArea {
@@ -674,10 +674,10 @@ component RateCell inherits Rectangle {
 export component MainWindow inherits Window {
     title: "ShareNet";
     icon: @image-url("../../assets/icon.png");
-    preferred-width: 450px;
-    preferred-height: 800px;
-    min-width: 400px;
-    min-height: 660px;
+    preferred-width: 900px;
+    preferred-height: 580px;
+    min-width: 780px;
+    min-height: 520px;
     background: Pal.bg;
     default-font-family: "Vazirmatn";
     default-font-size: 14px;
@@ -737,6 +737,7 @@ export component MainWindow inherits Window {
     in-out property <string> stats-time-all: "0:00";
     in-out property <string> stats-sessions: "0";
     callback open-stats();
+    callback open-link(string);
     callback stats-reset();
     in-out property <string> down-text: "0 B/s";
     in-out property <string> up-text: "0 B/s";
@@ -835,16 +836,141 @@ export component MainWindow inherits Window {
         }
     }
 
-    VerticalLayout {
+    HorizontalLayout {
         spacing: 0px;
+
+        // ---- sidebar (left)
+        Rectangle {
+            width: 96px;
+            background: Pal.card;
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                background: Pal.line;
+            }
+            VerticalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 18px;
+                padding-bottom: 14px;
+                spacing: 6px;
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: 20px;
+                        background: Pal.acc;
+                        Path {
+                            width: 22px;
+                            height: 22px;
+                            x: 9px;
+                            y: 9px;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: "M12 3.5 L12 11.5 M7 6.6 A7 7 0 1 0 17 6.6";
+                            stroke: Pal.on-acc;
+                            stroke-width: 2.2px;
+                            stroke-line-cap: round;
+                            fill: transparent;
+                        }
+                    }
+                }
+                Text {
+                    text: "ShareNet";
+                    font-size: 12px;
+                    font-weight: 700;
+                    color: Pal.text;
+                    horizontal-alignment: center;
+                }
+                Rectangle { height: 10px; }
+                NavItem {
+                    icon: "M3 11 L12 3 L21 11 M5 9.5 V20 H19 V9.5";
+                    label: "خانه";
+                    active: root.view < 2;
+                    clicked => {
+                        if (root.view >= 2) {
+                            root.view = root.base-view;
+                            root.back-clicked();
+                        }
+                    }
+                }
+                NavItem {
+                    icon: "M5 20 V12 M12 20 V4 M19 20 V9";
+                    label: "آمار";
+                    active: root.view == 5;
+                    clicked => {
+                        root.view = 5;
+                        root.open-stats();
+                    }
+                }
+                NavItem {
+                    icon: "M4 4 H10 V10 H4 Z M14 4 H20 V10 H14 Z M4 14 H10 V20 H4 Z M14 14 H20 V20 H14 Z";
+                    label: "برنامه‌ها";
+                    active: root.view == 4;
+                    clicked => {
+                        root.view = 4;
+                        root.pick-open();
+                    }
+                }
+                NavItem {
+                    icon: "M4 7 H20 M4 17 H20 M9 4 V10 M15 14 V20";
+                    label: "تنظیمات";
+                    active: root.view == 3;
+                    clicked => {
+                        root.view = 3;
+                        root.open-settings();
+                    }
+                }
+                NavItem {
+                    icon: "M3 12 H8 L10.5 5 L13.5 19 L16 12 H21";
+                    label: "تشخیص مشکل";
+                    active: root.view == 2;
+                    clicked => {
+                        root.view = 2;
+                        root.open-diag();
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 40px;
+                        height: 40px;
+                        border-radius: 20px;
+                        background: sw.has-hover ? Pal.soft : transparent;
+                        Path {
+                            width: 22px;
+                            height: 22px;
+                            x: 9px;
+                            y: 9px;
+                            viewbox-width: 24;
+                            viewbox-height: 24;
+                            commands: root.dark
+                                ? "M12 8 A4 4 0 1 0 12 16 A4 4 0 1 0 12 8 Z M12 1.8 L12 4.2 M12 19.8 L12 22.2 M1.8 12 L4.2 12 M19.8 12 L22.2 12 M4.8 4.8 L6.5 6.5 M17.5 17.5 L19.2 19.2 M4.8 19.2 L6.5 17.5 M17.5 6.5 L19.2 4.8"
+                                : "M20.5 14.5 A8.5 8.5 0 1 1 9.5 3.5 A7 7 0 0 0 20.5 14.5 Z";
+                            fill: Pal.acc;
+                            stroke: Pal.acc;
+                            stroke-width: root.dark ? 2px : 0.6px;
+                            stroke-line-cap: round;
+                            stroke-line-join: round;
+                        }
+                        sw := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.theme-toggled(); }
+                        }
+                    }
+                }
+            }
+        }
 
         // ---- main column
         VerticalLayout {
-            vertical-stretch: 1;
-            padding-left: 20px;
-            padding-right: 20px;
-            padding-top: 14px;
-            padding-bottom: 8px;
+            horizontal-stretch: 1;
+            padding-left: 26px;
+            padding-right: 26px;
+            padding-top: 18px;
+            padding-bottom: 16px;
             spacing: 0px;
 
             // ---- update banner
@@ -975,73 +1101,78 @@ export component MainWindow inherits Window {
                     width: parent.width;
                     height: parent.height;
 
-                    if root.shown == 0 : VerticalLayout {
-                        spacing: 10px;
-                        padding-top: 8px;
-                        alignment: start;
-
-                        // ---- top bar: logo + theme switch
+                    if root.shown == 0 : HorizontalLayout {
+                        spacing: 26px;
+                        // left: status, timer and the big button
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 8px;
+                        // ---- status chip + timer
                         HorizontalLayout {
-                            height: 42px;
-                            spacing: 10px;
+                            alignment: center;
                             Rectangle {
-                                width: 40px;
-                                height: 40px;
-                                border-radius: 20px;
-                                background: Pal.card;
-                                border-width: 1px;
-                                border-color: Pal.line;
-                                Path {
-                                    width: 20px;
-                                    height: 20px;
-                                    x: 10px;
-                                    y: 10px;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    commands: root.dark
-                                        ? "M12 8 A4 4 0 1 0 12 16 A4 4 0 1 0 12 8 Z M12 1.8 L12 4.2 M12 19.8 L12 22.2 M1.8 12 L4.2 12 M19.8 12 L22.2 12 M4.8 4.8 L6.5 6.5 M17.5 17.5 L19.2 19.2 M4.8 19.2 L6.5 17.5 M17.5 6.5 L19.2 4.8"
-                                        : "M20.5 14.5 A8.5 8.5 0 1 1 9.5 3.5 A7 7 0 0 0 20.5 14.5 Z";
-                                    fill: Pal.acc;
-                                    stroke: Pal.acc;
-                                    stroke-width: root.dark ? 2px : 0.6px;
-                                    stroke-line-cap: round;
-                                    stroke-line-join: round;
-                                }
-                                TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.theme-toggled(); }
-                                }
-                            }
-                            Rectangle { horizontal-stretch: 1; }
-                            Text {
-                                text: "ShareNet";
-                                font-size: 17px;
-                                font-weight: 700;
-                                color: Pal.text;
-                                vertical-alignment: center;
-                            }
-                            Rectangle {
-                                width: 34px;
                                 height: 34px;
-                                y: 4px;
                                 border-radius: 17px;
-                                background: Pal.acc;
-                                Path {
-                                    width: 18px;
-                                    height: 18px;
-                                    x: 8px;
-                                    y: 8px;
-                                    viewbox-width: 24;
-                                    viewbox-height: 24;
-                                    commands: "M12 3.5 L12 11.5 M7 6.6 A7 7 0 1 0 17 6.6";
-                                    stroke: Pal.on-acc;
-                                    stroke-width: 2.4px;
-                                    stroke-line-cap: round;
-                                    fill: transparent;
+                                background: root.connected ? Pal.acc.with-alpha(0.14) : Pal.soft;
+                                animate background { duration: 300ms; }
+                                HorizontalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        y: (parent.height - self.height) / 2;
+                                        border-radius: 4px;
+                                        background: root.connected ? Pal.acc : Pal.dot-off;
+                                    }
+                                    Text {
+                                        text: "\u{200F}" + root.title-text;
+                                        color: root.connected ? Pal.lo : Pal.mute;
+                                        font-size: 13.5px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
                                 }
                             }
                         }
+                        Text {
+                            text: root.timer-text;
+                            font-size: 52px;
+                            font-weight: 700;
+                            color: root.connected ? Pal.text : Pal.dim;
+                            horizontal-alignment: center;
+                            animate color { duration: 300ms; }
+                        }
 
+                        HorizontalLayout {
+                            alignment: center;
+                            Orb {
+                                k: root.height < 540px ? 0.8 : 1.0;
+                                on: root.connected;
+                                busy: root.busy;
+                                clicked => { root.orb-clicked(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            Text {
+                                text: "\u{200F}" + root.sub-text;
+                                color: Pal.mute;
+                                font-size: 12.5px;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                                max-width: 340px;
+                            }
+                        }
+
+                        }
+                        // right: where the traffic comes out, speed, phone
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 12px;
                         // ---- connection card: flag + country + IP (or the phone while not connected)
                         Rectangle {
                             height: 68px;
@@ -1137,69 +1268,6 @@ export component MainWindow inherits Window {
                             }
                         }
 
-                        Rectangle { vertical-stretch: 1; }
-
-                        // ---- status chip + timer
-                        HorizontalLayout {
-                            alignment: center;
-                            Rectangle {
-                                height: 34px;
-                                border-radius: 17px;
-                                background: root.connected ? Pal.acc.with-alpha(0.14) : Pal.soft;
-                                animate background { duration: 300ms; }
-                                HorizontalLayout {
-                                    padding-left: 16px;
-                                    padding-right: 16px;
-                                    spacing: 8px;
-                                    Rectangle {
-                                        width: 8px;
-                                        height: 8px;
-                                        y: (parent.height - self.height) / 2;
-                                        border-radius: 4px;
-                                        background: root.connected ? Pal.acc : Pal.dot-off;
-                                    }
-                                    Text {
-                                        text: "\u{200F}" + root.title-text;
-                                        color: root.connected ? Pal.lo : Pal.mute;
-                                        font-size: 13.5px;
-                                        font-weight: 700;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                        Text {
-                            text: root.timer-text;
-                            font-size: 52px;
-                            font-weight: 700;
-                            color: root.connected ? Pal.text : Pal.dim;
-                            horizontal-alignment: center;
-                            animate color { duration: 300ms; }
-                        }
-
-                        HorizontalLayout {
-                            alignment: center;
-                            Orb {
-                                k: (root.update-visible || root.phone-outdated || root.kill-active || root.height < 740px) ? 0.7 : 1.0;
-                                on: root.connected;
-                                busy: root.busy;
-                                clicked => { root.orb-clicked(); }
-                            }
-                        }
-                        HorizontalLayout {
-                            alignment: center;
-                            Text {
-                                text: "\u{200F}" + root.sub-text;
-                                color: Pal.mute;
-                                font-size: 12.5px;
-                                wrap: word-wrap;
-                                horizontal-alignment: center;
-                                max-width: 340px;
-                            }
-                        }
-
-                        Rectangle { vertical-stretch: 1; }
-
                         if root.error-text != "" : Note {
                             text: root.error-text;
                             info: root.error-info;
@@ -1237,162 +1305,136 @@ export component MainWindow inherits Window {
                             font-size: 11px;
                             horizontal-alignment: center;
                         }
+                        }
                     }
 
                     if root.shown == 5 : Page {
-                        HorizontalLayout {
-                            height: 38px;
-                            Rectangle { horizontal-stretch: 1; }
-                            Text {
-                                text: "\u{200F}" + "آمار";
-                                font-size: 22px;
-                                font-weight: 700;
-                                color: Pal.text;
-                                vertical-alignment: center;
+                        Text {
+                            text: "\u{200F}" + "آمار";
+                            font-size: 22px;
+                            font-weight: 700;
+                            color: Pal.text;
+                            horizontal-alignment: right;
+                        }
+                                                Text {
+                            text: root.stats-week-total;
+                            font-size: 34px;
+                            font-weight: 700;
+                            color: Pal.text;
+                            horizontal-alignment: right;
+                        }
+                        Text {
+                            text: "\u{200F}" + "مصرف ۷ روز اخیر";
+                            font-size: 13px;
+                            color: Pal.mute;
+                            horizontal-alignment: right;
+                        }
+                        Rectangle { height: 4px; }
+                        // 7-day bars: only today's amount is written
+                        Rectangle {
+                            height: 150px;
+                            Rectangle {
+                                y: parent.height - 26px;
+                                height: 1px;
+                                background: Pal.line;
+                            }
+                            HorizontalLayout {
+                                alignment: space-around;
+                                for b in root.stats-bars : VerticalLayout {
+                                    width: 56px;
+                                    alignment: end;
+                                    spacing: 6px;
+                                    Text {
+                                        text: b.today ? b.text : "";
+                                        color: Pal.lo;
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                    }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 6px + 92px * b.frac;
+                                            width: 24px;
+                                            border-radius: 12px;
+                                            background: b.today ? Pal.acc : Pal.soft;
+                                            animate height { duration: 300ms; easing: ease-out; }
+                                        }
+                                    }
+                                    Text {
+                                        text: "\u{200F}" + b.label;
+                                        color: b.today ? Pal.text : Pal.mute;
+                                        font-size: 12px;
+                                        font-weight: b.today ? 700 : 400;
+                                        horizontal-alignment: center;
+                                        height: 20px;
+                                    }
+                                }
                             }
                         }
-                        Flickable {
-                            vertical-stretch: 1;
-                            content-height: stats-col.preferred-height;
-                            stats-col := VerticalLayout {
-                                width: parent.width;
-                                spacing: 10px;
-                                // weekly chart
-                                Rectangle {
-                                    height: 244px;
-                                    background: Pal.card;
-                                    border-width: 1px;
-                                    border-color: Pal.line;
-                                    border-radius: 28px;
-                                    VerticalLayout {
-                                        padding: 16px;
-                                        spacing: 6px;
-                                        HorizontalLayout {
-                                            height: 26px;
-                                            Text {
-                                                text: root.stats-week-total;
-                                                color: Pal.lo;
-                                                font-size: 15px;
-                                                font-weight: 700;
-                                                vertical-alignment: center;
-                                            }
-                                            Rectangle { horizontal-stretch: 1; }
-                                            Text {
-                                                text: "\u{200F}" + "مصرف ۷ روز اخیر";
-                                                color: Pal.text;
-                                                font-size: 14px;
-                                                font-weight: 700;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                        HorizontalLayout {
-                                            vertical-stretch: 1;
-                                            alignment: space-around;
-                                            for b in root.stats-bars : VerticalLayout {
-                                                width: 44px;
-                                                alignment: end;
-                                                spacing: 5px;
-                                                Text {
-                                                    text: b.text;
-                                                    color: b.today ? Pal.lo : Pal.dim;
-                                                    font-size: 10px;
-                                                    font-weight: b.today ? 700 : 400;
-                                                    horizontal-alignment: center;
-                                                }
-                                                Rectangle {
-                                                    height: 8px + 120px * b.frac;
-                                                    width: 28px;
-                                                    border-radius: 14px;
-                                                    background: b.today ? Pal.acc : Pal.soft;
-                                                    border-width: b.today ? 0px : 1px;
-                                                    border-color: Pal.line;
-                                                    animate height { duration: 300ms; easing: ease-out; }
-                                                }
-                                                Text {
-                                                    text: "\u{200F}" + b.label;
-                                                    color: b.today ? Pal.text : Pal.mute;
-                                                    font-size: 11.5px;
-                                                    font-weight: b.today ? 700 : 400;
-                                                    horizontal-alignment: center;
-                                                }
-                                            }
-                                        }
+                        Rectangle { height: 4px; }
+                        // plain rows, one card
+                        Rectangle {
+                            background: Pal.card;
+                            border-width: 1px;
+                            border-color: Pal.line;
+                            border-radius: 24px;
+                            VerticalLayout {
+                                padding-left: 20px;
+                                padding-right: 20px;
+                                for row[i] in [
+                                    { name: "امروز", value: root.stats-today + "  ·  " + root.stats-time-today },
+                                    { name: "۷ روز اخیر", value: root.stats-week + "  ·  " + root.stats-time-week },
+                                    { name: "از اول تا الان", value: root.stats-all + "  ·  " + root.stats-time-all },
+                                    { name: "تعداد اتصال‌ها", value: root.stats-sessions },
+                                ] : VerticalLayout {
+                                    if i > 0 : Rectangle {
+                                        height: 1px;
+                                        background: Pal.line;
                                     }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    MiniStat {
-                                        label: "مصرف امروز";
-                                        value: root.stats-today;
-                                        icon: "M12 4 V18 M6 12 L12 18 L18 12";
-                                    }
-                                    MiniStat {
-                                        label: "اتصال امروز";
-                                        value: root.stats-time-today;
-                                        icon: "M12 4 A8 8 0 1 0 12 20 A8 8 0 1 0 12 4 Z M12 8 V12 L15 14";
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    MiniStat {
-                                        label: "مصرف هفته";
-                                        value: root.stats-week;
-                                        icon: "M5 20 V12 M12 20 V4 M19 20 V9";
-                                    }
-                                    MiniStat {
-                                        label: "اتصال هفته";
-                                        value: root.stats-time-week;
-                                        icon: "M12 4 A8 8 0 1 0 12 20 A8 8 0 1 0 12 4 Z M12 8 V12 L15 14";
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    MiniStat {
-                                        label: "کل مصرف";
-                                        value: root.stats-all;
-                                        icon: "M5 20 V12 M12 20 V4 M19 20 V9";
-                                    }
-                                    MiniStat {
-                                        label: "کل زمان اتصال";
-                                        value: root.stats-time-all;
-                                        icon: "M12 4 A8 8 0 1 0 12 20 A8 8 0 1 0 12 4 Z M12 8 V12 L15 14";
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    MiniStat {
-                                        label: "تعداد اتصال‌ها";
-                                        value: root.stats-sessions;
-                                        icon: "M13 3 L5 14 H12 L11 21 L19 10 H12 Z";
-                                    }
-                                    Rectangle {
-                                        horizontal-stretch: 1;
-                                        preferred-width: 10px;
-                                        height: 92px;
-                                        background: Pal.card;
-                                        border-width: 1px;
-                                        border-color: Pal.line;
-                                        border-radius: 24px;
+                                    HorizontalLayout {
+                                        height: 44px;
                                         Text {
-                                            text: "\u{200F}" + "پاک کردن آمار";
-                                            color: Pal.err-text;
-                                            font-size: 13.5px;
+                                            text: row.value;
+                                            color: Pal.text;
+                                            font-size: 14px;
                                             font-weight: 700;
-                                            horizontal-alignment: center;
                                             vertical-alignment: center;
                                         }
-                                        TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => { root.stats-reset(); }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Text {
+                                            text: "\u{200F}" + row.name;
+                                            color: Pal.mute;
+                                            font-size: 14px;
+                                            vertical-alignment: center;
                                         }
                                     }
                                 }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 36px;
+                            alignment: start;
+                            Rectangle {
+                                width: 110px;
                                 Text {
-                                    text: "\u{200F}" + "آمار فقط روی همین کامپیوتر ذخیره می‌شه";
-                                    color: Pal.dim;
-                                    font-size: 11px;
-                                    horizontal-alignment: center;
+                                    text: "\u{200F}" + "پاک کردن آمار";
+                                    color: Pal.err-text;
+                                    font-size: 12.5px;
+                                    horizontal-alignment: left;
+                                    vertical-alignment: center;
                                 }
+                                TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.stats-reset(); }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Text {
+                                text: "\u{200F}" + "آمار فقط روی همین کامپیوتر ذخیره می‌شه";
+                                color: Pal.dim;
+                                font-size: 11px;
+                                vertical-alignment: center;
                             }
                         }
                     }
@@ -1542,13 +1584,6 @@ export component MainWindow inherits Window {
                             clicked => { root.diag-run(); }
                         }
                     }
-                    GhostButton {
-                        text: "\u{200F}" + "برگشت";
-                        clicked => {
-                            root.view = root.prev-view;
-                            root.back-clicked();
-                        }
-                    }
                 }
 
                     if root.shown == 3 : Page {
@@ -1663,11 +1698,62 @@ export component MainWindow inherits Window {
                         }
                     }
                     Rectangle { vertical-stretch: 1; }
-                    GhostButton {
-                        text: "\u{200F}" + "برگشت";
-                        clicked => {
-                            root.view = root.prev-view;
-                            root.back-clicked();
+                    // about: project and author on GitHub
+                    Rectangle {
+                        height: 112px;
+                        background: Pal.card;
+                        border-width: 1px;
+                        border-color: Pal.line;
+                        border-radius: 24px;
+                        VerticalLayout {
+                            padding-left: 18px;
+                            padding-right: 18px;
+                            for link[i] in [
+                                { name: "مخزن پروژه", url: "https://github.com/imhamiddev/Share-net", shown: "github.com/imhamiddev/Share-net" },
+                                { name: "سازنده", url: "https://github.com/imhamiddev", shown: "github.com/imhamiddev" },
+                            ] : VerticalLayout {
+                                if i > 0 : Rectangle {
+                                    height: 1px;
+                                    background: Pal.line;
+                                }
+                                Rectangle {
+                                    height: 55px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text {
+                                            text: link.shown;
+                                            color: Pal.mute;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Text {
+                                            text: "\u{200F}" + link.name;
+                                            color: Pal.text;
+                                            font-size: 14px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                        Path {
+                                            width: 18px;
+                                            height: 18px;
+                                            y: (parent.height - self.height) / 2;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                            commands: "M10 14 L14 10 M8.5 11.5 L6.5 13.5 A3.5 3.5 0 0 0 11.5 18.5 L13.5 16.5 M15.5 12.5 L17.5 10.5 A3.5 3.5 0 0 0 12.5 5.5 L10.5 7.5";
+                                            stroke: Pal.acc;
+                                            stroke-width: 2px;
+                                            stroke-line-cap: round;
+                                            stroke-line-join: round;
+                                            fill: transparent;
+                                        }
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-link(link.url); }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1876,87 +1962,6 @@ export component MainWindow inherits Window {
             }
         }
 
-        // ---- bottom navigation pill
-        HorizontalLayout {
-            alignment: center;
-            padding-bottom: 14px;
-            padding-top: 4px;
-            Rectangle {
-                height: 64px;
-                background: Pal.card;
-                border-width: 1px;
-                border-color: Pal.line;
-                border-radius: 32px;
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    spacing: 2px;
-                    alignment: center;
-                    VerticalLayout {
-                        alignment: center;
-                        NavItem {
-                            icon: "M3 11 L12 3 L21 11 M5 9.5 V20 H19 V9.5";
-                            label: "خانه";
-                            active: root.view < 2;
-                            clicked => {
-                                if (root.view >= 2) {
-                                    root.view = root.base-view;
-                                    root.back-clicked();
-                                }
-                            }
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        NavItem {
-                            icon: "M5 20 V12 M12 20 V4 M19 20 V9";
-                            label: "آمار";
-                            active: root.view == 5;
-                            clicked => {
-                                root.view = 5;
-                                root.open-stats();
-                            }
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        NavItem {
-                            icon: "M4 4 H10 V10 H4 Z M14 4 H20 V10 H14 Z M4 14 H10 V20 H4 Z M14 14 H20 V20 H14 Z";
-                            label: "برنامه‌ها";
-                            active: root.view == 4;
-                            clicked => {
-                                root.view = 4;
-                                root.pick-open();
-                            }
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        NavItem {
-                            icon: "M4 7 H20 M4 17 H20 M9 4 V10 M15 14 V20";
-                            label: "تنظیمات";
-                            active: root.view == 3;
-                            clicked => {
-                                root.view = 3;
-                                root.open-settings();
-                            }
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        NavItem {
-                            icon: "M3 12 H8 L10.5 5 L13.5 19 L16 12 H21";
-                            label: "تشخیص";
-                            active: root.view == 2;
-                            clicked => {
-                                root.view = 2;
-                                root.open-diag();
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     // ---- close confirmation

@@ -25,7 +25,7 @@ object UsageStore {
         val sessions: Long
     )
 
-    private val LABELS = arrayOf("ش", "۱ش", "۲ش", "۳ش", "۴ش", "۵ش", "ج") // Saturday first
+    private val LABELS = arrayOf("ش", "ی", "د", "س", "چ", "پ", "ج") // Saturday first
 
     /** The current local day number (changes at local midnight). */
     private fun today(): Long {

@@ -2372,6 +2372,16 @@ fn main() {
     });
 
     // ---- back from diagnostics / settings
+    ui.on_open_link(|url| {
+        // only the project's own pages can be opened from here
+        let url = url.to_string();
+        if url == "https://github.com/imhamiddev/Share-net" || url == "https://github.com/imhamiddev" {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "start", "", &url]);
+            hide(&mut c);
+            let _ = c.spawn();
+        }
+    });
     ui.on_open_stats({
         let weak = ui.as_weak();
         move || {
