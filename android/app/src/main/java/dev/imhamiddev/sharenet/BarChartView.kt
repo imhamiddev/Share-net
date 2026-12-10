@@ -33,18 +33,22 @@ class BarChartView(
     }
 
     override fun onMeasure(w: Int, h: Int) {
-        setMeasuredDimension(resolveSize((300 * d).toInt(), w), (190 * d).toInt())
+        setMeasuredDimension(resolveSize((300 * d).toInt(), w), (170 * d).toInt())
     }
 
     override fun onDraw(c: Canvas) {
         if (items.isEmpty()) return
         val n = items.size
         val slot = width.toFloat() / n
-        val barW = minOf(slot * 0.56f, 30 * d)
+        val barW = minOf(slot * 0.42f, 22 * d)
         val topPad = 16 * d
         val labelH = 22 * d
         val maxH = height - topPad - labelH - 6 * d
         paint.textAlign = Paint.Align.CENTER
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = d
+        paint.color = lineColor
+        c.drawLine(0f, height - labelH + 4 * d, width.toFloat(), height - labelH + 4 * d, paint)
         for ((i, it) in items.withIndex()) {
             val cx = slot * i + slot / 2f
             val h = 8 * d + (maxH - 8 * d) * it.frac.coerceIn(0f, 1f)
@@ -53,20 +57,17 @@ class BarChartView(
             paint.style = Paint.Style.FILL
             paint.color = if (it.today) accent else barColor
             c.drawRoundRect(rect, barW / 2f, barW / 2f, paint)
-            if (!it.today) {
-                paint.style = Paint.Style.STROKE
-                paint.strokeWidth = d
-                paint.color = lineColor
-                c.drawRoundRect(rect, barW / 2f, barW / 2f, paint)
-            }
             paint.style = Paint.Style.FILL
-            // amount above the bar
-            paint.typeface = if (it.today) bold else regular
-            paint.textSize = 10 * d
-            paint.color = if (it.today) accent else mutedColor
-            c.drawText(it.text, cx, bottom - h - 5 * d, paint)
+            // the amount is only written above today's bar
+            if (it.today && it.text.isNotEmpty()) {
+                paint.typeface = bold
+                paint.textSize = 11 * d
+                paint.color = accent
+                c.drawText(it.text, cx, bottom - h - 6 * d, paint)
+            }
             // day letter below
-            paint.textSize = 12 * d
+            paint.typeface = if (it.today) bold else regular
+            paint.textSize = 11.5f * d
             paint.color = if (it.today) textColor else mutedColor
             c.drawText(it.label, cx, height - 5 * d, paint)
         }

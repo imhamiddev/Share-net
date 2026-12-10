@@ -76,11 +76,8 @@ class MainActivity : Activity() {
     private lateinit var chart: BarChartView
     private lateinit var weekTotalView: TextView
     private lateinit var stToday: TextView
-    private lateinit var stTimeToday: TextView
     private lateinit var stWeek: TextView
-    private lateinit var stTimeWeek: TextView
     private lateinit var stAll: TextView
-    private lateinit var stTimeAll: TextView
     private lateinit var stSessions: TextView
 
     // settings page
@@ -137,8 +134,6 @@ class MainActivity : Activity() {
         getSharedPreferences("ui", Context.MODE_PRIVATE).edit().putInt("theme", v).apply()
         recreate()
     }
-
-    private fun toggleTheme() = setThemePref(if (dark) 1 else 2)
 
     // ------------------------------------------------------------------ helpers
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -339,7 +334,7 @@ class MainActivity : Activity() {
         ipTextView.textDirection = View.TEXT_DIRECTION_LTR
         downView.textDirection = View.TEXT_DIRECTION_LTR
         upView.textDirection = View.TEXT_DIRECTION_LTR
-        for (tv in listOf(stToday, stTimeToday, stWeek, stTimeWeek, stAll, stTimeAll, stSessions, weekTotalView)) {
+        for (tv in listOf(stToday, stWeek, stAll, stSessions, weekTotalView)) {
             tv.textDirection = View.TEXT_DIRECTION_LTR
         }
         selectTab(0, false)
@@ -453,14 +448,6 @@ class MainActivity : Activity() {
             LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
         )
         top.addView(label("ShareNet", 19f, cText, bold = true))
-        top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        top.addView(
-            FrameLayout(this).apply {
-                background = rounded(cCard, 22, cLine)
-                addView(ThemeToggle(this@MainActivity, dark).apply { setOnClickListener { toggleTheme() } })
-            },
-            LinearLayout.LayoutParams(dp(44), dp(44))
-        )
         content.addView(top, lp(MATCH, WRAP, bottom = 6))
 
         // update banner
@@ -604,82 +591,63 @@ class MainActivity : Activity() {
     }
 
     // ---- statistics
-    private fun miniStat(name: String, res: Int): Pair<LinearLayout, TextView> {
-        val v = label("0", 14.5f, cText, bold = true).apply {
-            background = rounded(cInset, 20)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+    private fun statRow(name: String): Pair<LinearLayout, TextView> {
+        val value = label("", 14f, cText, bold = true, gravity = Gravity.END or Gravity.CENTER_VERTICAL)
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(15), dp(18), dp(15))
+            addView(label(name, 14f, cMute, gravity = Gravity.START or Gravity.CENTER_VERTICAL), LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(value)
         }
-        val box = card(24).apply {
-            setPadding(dp(14), dp(14), dp(14), dp(14))
-            addView(
-                LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    addView(icon(res, cAcc, 18))
-                    addView(label(name, 12.5f, cMute, gravity = Gravity.START), LinearLayout.LayoutParams(WRAP, WRAP).apply { marginStart = dp(8) })
-                }
-            )
-            addView(v, lp(MATCH, WRAP, top = 10))
-        }
-        return Pair(box, v)
+        return Pair(row, value)
     }
 
-    private fun statsRow(a: LinearLayout, b: View): LinearLayout =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(a, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(5) })
-            addView(b, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(5) })
-        }
+    private fun divider(): View = View(this).apply { setBackgroundColor(cLine) }
 
     private fun buildStats(): ScrollView {
         val col = pageColumn()
-        col.addView(title("آمار"), lp(MATCH, WRAP, bottom = 12))
+        col.addView(title("آمار"), lp(MATCH, WRAP, bottom = 18))
 
-        weekTotalView = label("0 B", 15f, cAcc, bold = true, gravity = Gravity.START)
+        // the number that matters, then the last 7 days
+        weekTotalView = label("0 B", 40f, cText, bold = true, gravity = Gravity.START)
+        col.addView(weekTotalView)
+        col.addView(label("مصرف ۷ روز اخیر", 13f, cMute, gravity = Gravity.START), lp(MATCH, WRAP, top = 0, bottom = 14))
         chart = BarChartView(this, cAcc, cSoft, cLine, cText, cMute, regularTf, boldTf)
-        val chartCard = card(30).apply {
-            setPadding(dp(18), dp(16), dp(18), dp(8))
-            addView(
-                LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    addView(label("مصرف ۷ روز اخیر", 14f, cText, bold = true, gravity = Gravity.START), LinearLayout.LayoutParams(0, WRAP, 1f))
-                    addView(weekTotalView)
+        col.addView(chart, lp(MATCH, WRAP, bottom = 22))
+
+        // plain rows instead of a pile of cards
+        val (r1, v1) = statRow("امروز"); stToday = v1
+        val (r2, v2) = statRow("۷ روز اخیر"); stWeek = v2
+        val (r3, v3) = statRow("از اول تا الان"); stAll = v3
+        val (r4, v4) = statRow("تعداد اتصال‌ها"); stSessions = v4
+        val list = card(24).apply {
+            addView(r1); addView(divider(), LinearLayout.LayoutParams(MATCH, dp(1)))
+            addView(r2); addView(divider(), LinearLayout.LayoutParams(MATCH, dp(1)))
+            addView(r3); addView(divider(), LinearLayout.LayoutParams(MATCH, dp(1)))
+            addView(r4)
+        }
+        col.addView(list, lp(MATCH, WRAP))
+
+        col.addView(
+            label("پاک کردن آمار", 13f, cErr, gravity = Gravity.START).apply {
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+                isClickable = true
+                setOnClickListener {
+                    android.app.AlertDialog.Builder(this@MainActivity)
+                        .setTitle("پاک کردن آمار")
+                        .setMessage("همه‌ی آمار مصرف و زمان اتصال پاک می‌شه. مطمئنی؟")
+                        .setPositiveButton("پاک کن") { _, _ ->
+                            UsageStore.reset(this@MainActivity)
+                            fillStats()
+                        }
+                        .setNegativeButton("نه", null)
+                        .show()
                 }
-            )
-            addView(chart, lp(MATCH, WRAP, top = 6))
-        }
-        col.addView(chartCard, lp(MATCH, WRAP, bottom = 10))
-
-        val (c1, v1) = miniStat("مصرف امروز", R.drawable.ic_down); stToday = v1
-        val (c2, v2) = miniStat("اتصال امروز", R.drawable.ic_clock); stTimeToday = v2
-        val (c3, v3) = miniStat("مصرف هفته", R.drawable.ic_stats); stWeek = v3
-        val (c4, v4) = miniStat("اتصال هفته", R.drawable.ic_clock); stTimeWeek = v4
-        val (c5, v5) = miniStat("کل مصرف", R.drawable.ic_stats); stAll = v5
-        val (c6, v6) = miniStat("کل زمان اتصال", R.drawable.ic_clock); stTimeAll = v6
-        val (c7, v7) = miniStat("تعداد اتصال‌ها", R.drawable.ic_bolt); stSessions = v7
-        col.addView(statsRow(c1, c2), lp(MATCH, WRAP, bottom = 10))
-        col.addView(statsRow(c3, c4), lp(MATCH, WRAP, bottom = 10))
-        col.addView(statsRow(c5, c6), lp(MATCH, WRAP, bottom = 10))
-
-        val resetBox = label("پاک کردن آمار", 13.5f, cErr, bold = true).apply {
-            background = rounded(cCard, 24, cLine)
-            isClickable = true
-            setOnClickListener {
-                android.app.AlertDialog.Builder(this@MainActivity)
-                    .setTitle("پاک کردن آمار")
-                    .setMessage("همه‌ی آمار مصرف و زمان اتصال پاک می‌شه. مطمئنی؟")
-                    .setPositiveButton("پاک کن") { _, _ ->
-                        UsageStore.reset(this@MainActivity)
-                        fillStats()
-                    }
-                    .setNegativeButton("نه", null)
-                    .show()
-            }
-            pressable(this)
-        }
-        col.addView(statsRow(c7, resetBox), lp(MATCH, dp(96)).apply { bottomMargin = dp(10) })
-        col.addView(label("آمار فقط روی همین گوشی ذخیره می‌شه", 11f, cDim), lp(MATCH, WRAP, top = 4))
+            },
+            lp(WRAP, WRAP, top = 14)
+        )
+        col.addView(label("آمار فقط روی همین گوشی ذخیره می‌شه", 11f, cDim, gravity = Gravity.START), lp(MATCH, WRAP, top = 2))
         return page(col)
     }
 
@@ -698,12 +666,9 @@ class MainActivity : Activity() {
             )
         })
         weekTotalView.text = fmt(s.weekBytes)
-        stToday.text = fmt(s.todayBytes)
-        stTimeToday.text = clockShort(s.todaySecs)
-        stWeek.text = fmt(s.weekBytes)
-        stTimeWeek.text = clockShort(s.weekSecs)
-        stAll.text = fmt(s.allBytes)
-        stTimeAll.text = clockShort(s.allSecs)
+        stToday.text = fmt(s.todayBytes) + "  ·  " + clockShort(s.todaySecs)
+        stWeek.text = fmt(s.weekBytes) + "  ·  " + clockShort(s.weekSecs)
+        stAll.text = fmt(s.allBytes) + "  ·  " + clockShort(s.allSecs)
         stSessions.text = s.sessions.toString()
     }
 
@@ -712,28 +677,28 @@ class MainActivity : Activity() {
         val col = pageColumn()
         col.addView(title("تنظیمات"), lp(MATCH, WRAP, bottom = 12))
 
-        // appearance
+        // appearance: three icons (dark, light, like the phone)
         val pref = getSharedPreferences("ui", Context.MODE_PRIVATE).getInt("theme", 0)
         val current = when (pref) { 1 -> 1; 3 -> 3; else -> 2 }
-        fun themeChip(text: String, value: Int) = label(text, 13f, if (current == value) cOnAcc else cAcc, bold = true).apply {
+        fun themeIcon(res: Int, value: Int, desc: String) = FrameLayout(this).apply {
             background = rounded(if (current == value) cAcc else cSoft, 30)
-            setPadding(dp(8), dp(11), dp(8), dp(11))
+            contentDescription = desc
             isClickable = true
             setOnClickListener { if (current != value) setThemePref(value) }
+            addView(
+                ImageView(this@MainActivity).apply { setImageResource(res); setColorFilter(if (current == value) cOnAcc else cMute) },
+                FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER)
+            )
             pressable(this)
         }
         val themeCard = card(28).apply {
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-            addView(label("ظاهر برنامه", 15f, cText, bold = true, gravity = Gravity.START))
-            addView(
-                LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    addView(themeChip("تیره", 2), LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(4) })
-                    addView(themeChip("روشن", 1), LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(4); marginEnd = dp(4) })
-                    addView(themeChip("مثل گوشی", 3), LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(4) })
-                },
-                lp(MATCH, WRAP, top = 12)
-            )
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label("ظاهر برنامه", 15f, cText, bold = true, gravity = Gravity.START), LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(themeIcon(R.drawable.ic_moon, 2, "dark"), LinearLayout.LayoutParams(dp(52), dp(44)).apply { marginStart = dp(6) })
+            addView(themeIcon(R.drawable.ic_sun, 1, "light"), LinearLayout.LayoutParams(dp(52), dp(44)).apply { marginStart = dp(6) })
+            addView(themeIcon(R.drawable.ic_phone, 3, "system"), LinearLayout.LayoutParams(dp(52), dp(44)).apply { marginStart = dp(6) })
         }
         col.addView(themeCard, lp(MATCH, WRAP, bottom = 10))
 
@@ -762,11 +727,27 @@ class MainActivity : Activity() {
 
         // about
         val ver = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (e: Exception) { "" }
+        fun linkRow(name: String, url: String): LinearLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(12), dp(4), dp(12))
+            isClickable = true
+            setOnClickListener {
+                try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                catch (e: Exception) { Toast.makeText(this@MainActivity, url, Toast.LENGTH_LONG).show() }
+            }
+            addView(label(name, 14f, cText, gravity = Gravity.START), LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(label(url.removePrefix("https://"), 11.5f, cMute).apply { textDirection = View.TEXT_DIRECTION_LTR })
+            addView(icon(R.drawable.ic_link, cAcc, 18), LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginStart = dp(10) })
+        }
         val aboutCard = card(28).apply {
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setPadding(dp(16), dp(16), dp(16), dp(8))
             addView(label("درباره ShareNet", 15f, cText, bold = true, gravity = Gravity.START))
-            addView(label("نسخه $ver", 12.5f, cMute, gravity = Gravity.START), lp(MATCH, WRAP, top = 6))
-            addView(label("ورود و ثبت‌نام نداره؛ همه‌چیز روی همین گوشی می‌مونه.", 12.5f, cMute, gravity = Gravity.START), lp(MATCH, WRAP, top = 2))
+            addView(label("نسخه $ver", 12.5f, cMute, gravity = Gravity.START), lp(MATCH, WRAP, top = 4, bottom = 6))
+            addView(divider(), LinearLayout.LayoutParams(MATCH, dp(1)))
+            addView(linkRow("مخزن پروژه", "https://github.com/imhamiddev/Share-net"))
+            addView(divider(), LinearLayout.LayoutParams(MATCH, dp(1)))
+            addView(linkRow("سازنده", "https://github.com/imhamiddev"))
         }
         col.addView(aboutCard, lp(MATCH, WRAP))
         return page(col)
@@ -990,12 +971,17 @@ class MainActivity : Activity() {
             flagBox.text = "●"
             flagBox.setTextColor(cDim)
             ipCountryView.text = "اشتراک خاموشه"
-            ipTextView.text = "منتظر دکمه"
+            ipTextView.text = ""
         }
+        syncIpLine()
     }
 
     private fun fa(n: Long): String =
         n.toString().map { if (it in '0'..'9') ('۰' + (it - '0')) else it }.joinToString("")
+
+    private fun syncIpLine() {
+        ipTextView.visibility = if (ipTextView.text.isEmpty()) View.GONE else View.VISIBLE
+    }
 
     private fun fmtRate(bps: Double): String = when {
         bps < 1024.0 -> String.format(Locale.US, "%.0f B/s", bps)
