@@ -15,7 +15,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
+import android.transition.TransitionManager
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -23,46 +25,89 @@ import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
 
 class MainActivity : Activity() {
 
-    // ---- palette: white + orange
-    private val cOrange = Color.parseColor("#FF7A1A")
-    private val cOrangeHi = Color.parseColor("#FFA040")
-    private val cOrangeLo = Color.parseColor("#FF6200")
-    // theme colours: set in applyTheme() (light / dark)
-    private var dark = false
-    private var cBg = Color.WHITE
-    private var cSurface = Color.WHITE
-    private var cText = Color.parseColor("#1F2330")
-    private var cMute = Color.parseColor("#7C8190")
-    private var cDim = Color.parseColor("#A0A4B0")
-    private var cCard = Color.parseColor("#FFF6EE")
-    private var cLine = Color.parseColor("#F6E4D4")
-    private var cSoft = Color.parseColor("#FFE9D6")
+    // ---- design: near-black surfaces, one orange accent (light theme uses the same layout)
+    private val cAcc = Color.parseColor("#FF7A1A")
+    private val cOnAcc = Color.parseColor("#190C00")
+    private val cAccSoft = Color.argb(40, 255, 122, 26)
+    private var dark = true
+    private var cBg = Color.BLACK
+    private var cCard = Color.BLACK
+    private var cLine = Color.BLACK
+    private var cText = Color.WHITE
+    private var cMute = Color.GRAY
+    private var cDim = Color.GRAY
+    private var cSoft = Color.BLACK
+    private var cInset = Color.BLACK
+    private val cErr = Color.parseColor("#FF9C8A")
+
+    private lateinit var regularTf: Typeface
+    private lateinit var boldTf: Typeface
 
     private lateinit var orb: OrbView
-    private lateinit var titleView: TextView
+    private lateinit var statusChip: TextView
+    private lateinit var timerView: TextView
     private lateinit var subView: TextView
     private lateinit var mainGroup: LinearLayout
-    private lateinit var statsCard: LinearLayout
     private lateinit var hintView: TextView
     private lateinit var gateCard: LinearLayout
     private lateinit var batteryCard: LinearLayout
     private lateinit var updateCard: LinearLayout
     private lateinit var updateText: TextView
     private lateinit var updateAction: TextView
-    private lateinit var statDown: TextView
-    private lateinit var statUp: TextView
-    private lateinit var statConn: TextView
+    private lateinit var flagBox: TextView
+    private lateinit var ipCountryView: TextView
+    private lateinit var ipTextView: TextView
+    private lateinit var downView: TextView
+    private lateinit var upView: TextView
+
+    // statistics page
+    private lateinit var chart: BarChartView
+    private lateinit var weekTotalView: TextView
+    private lateinit var stToday: TextView
+    private lateinit var stTimeToday: TextView
+    private lateinit var stWeek: TextView
+    private lateinit var stTimeWeek: TextView
+    private lateinit var stAll: TextView
+    private lateinit var stTimeAll: TextView
+    private lateinit var stSessions: TextView
+
+    // settings page
+    private lateinit var batteryStatus: TextView
+    private lateinit var batteryButton: TextView
+
+    private lateinit var navBar: LinearLayout
+    private val navItems = ArrayList<LinearLayout>()
+    private val pages = ArrayList<View>()
+    private var tab = 0
 
     private var updating = false
     private var lastRunning: Boolean? = null
     private var lastGate: Boolean? = null
+
+    // the public IP the computer will appear with (the phone's own IP), and its country
+    private var ipText = ""
+    private var ipCountry = ""
+    private var ipCc = ""
+    private var ipFetchedAt = 0L
+    private var ipBusy = false
+
+    // live speed
+    private var rateServer: Socks5Server? = null
+    private var rateUp = 0L
+    private var rateDown = 0L
+    private var rateT = 0L
 
     private val handler = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable {
@@ -73,24 +118,27 @@ class MainActivity : Activity() {
     }
 
     private fun applyTheme() {
-        val pref = getSharedPreferences("ui", Context.MODE_PRIVATE).getInt("theme", 0) // 0 auto, 1 light, 2 dark
+        // 1 light, 2 dark, 3 follow the phone; nothing chosen yet = dark (the design is dark first)
+        val pref = getSharedPreferences("ui", Context.MODE_PRIVATE).getInt("theme", 0)
         val sysDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        dark = when (pref) { 1 -> false; 2 -> true; else -> sysDark }
+        dark = when (pref) { 1 -> false; 3 -> sysDark; else -> true }
         if (dark) {
-            cBg = Color.parseColor("#14100D"); cSurface = Color.parseColor("#1D1713")
-            cText = Color.parseColor("#F5EFE9"); cMute = Color.parseColor("#A89F96"); cDim = Color.parseColor("#7D756D")
-            cCard = Color.parseColor("#241B14"); cLine = Color.parseColor("#3A2A1D"); cSoft = Color.parseColor("#3D2616")
+            cBg = Color.parseColor("#0A0A0B"); cCard = Color.parseColor("#141415"); cLine = Color.parseColor("#242427")
+            cText = Color.parseColor("#FFFFFF"); cMute = Color.parseColor("#8E8E93"); cDim = Color.parseColor("#5C5C61")
+            cSoft = Color.parseColor("#1D1D20"); cInset = Color.parseColor("#0C0C0D")
         } else {
-            cBg = Color.WHITE; cSurface = Color.WHITE
-            cText = Color.parseColor("#1F2330"); cMute = Color.parseColor("#7C8190"); cDim = Color.parseColor("#A0A4B0")
-            cCard = Color.parseColor("#FFF6EE"); cLine = Color.parseColor("#F6E4D4"); cSoft = Color.parseColor("#FFE9D6")
+            cBg = Color.parseColor("#F5F5F7"); cCard = Color.WHITE; cLine = Color.parseColor("#E6E6EA")
+            cText = Color.parseColor("#141416"); cMute = Color.parseColor("#6F6F76"); cDim = Color.parseColor("#A4A4AB")
+            cSoft = Color.parseColor("#EDEDF0"); cInset = Color.parseColor("#F2F2F5")
         }
     }
 
-    private fun toggleTheme() {
-        getSharedPreferences("ui", Context.MODE_PRIVATE).edit().putInt("theme", if (dark) 1 else 2).apply()
+    private fun setThemePref(v: Int) {
+        getSharedPreferences("ui", Context.MODE_PRIVATE).edit().putInt("theme", v).apply()
         recreate()
     }
+
+    private fun toggleTheme() = setThemePref(if (dark) 1 else 2)
 
     // ------------------------------------------------------------------ helpers
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -102,10 +150,8 @@ class MainActivity : Activity() {
             if (strokeColor != null) setStroke(dp(1), strokeColor)
         }
 
-    private fun orangeGradient(radiusDp: Int): GradientDrawable =
-        GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(cOrangeHi, cOrangeLo)).apply {
-            cornerRadius = dp(radiusDp).toFloat()
-        }
+    private fun circleBg(color: Int): GradientDrawable =
+        GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
 
     private fun label(text: String, sp: Float, color: Int, bold: Boolean = false, gravity: Int = Gravity.CENTER): TextView =
         TextView(this).apply {
@@ -115,6 +161,24 @@ class MainActivity : Activity() {
             if (bold) typeface = Typeface.DEFAULT_BOLD
             this.gravity = gravity
             setLineSpacing(0f, 1.25f)
+        }
+
+    private fun icon(res: Int, color: Int, sizeDp: Int): ImageView =
+        ImageView(this).apply {
+            setImageResource(res)
+            setColorFilter(color)
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
+        }
+
+    /** A round badge with an icon in it. */
+    private fun iconCircle(res: Int, iconColor: Int, bg: Int, sizeDp: Int, iconDp: Int): FrameLayout =
+        FrameLayout(this).apply {
+            background = circleBg(bg)
+            addView(
+                ImageView(this@MainActivity).apply { setImageResource(res); setColorFilter(iconColor) },
+                FrameLayout.LayoutParams(dp(iconDp), dp(iconDp), Gravity.CENTER)
+            )
+            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
         }
 
     /** Press feedback: shrinks a little on touch and springs back. Clicks still go through. */
@@ -131,25 +195,33 @@ class MainActivity : Activity() {
     }
 
     private fun primaryButton(text: String, onClick: () -> Unit): TextView =
-        label(text, 15f, Color.WHITE, bold = true).apply {
-            background = orangeGradient(16)
-            elevation = dp(6).toFloat()
+        label(text, 15f, cOnAcc, bold = true).apply {
+            background = rounded(cAcc, 30)
             isClickable = true
             setOnClickListener { onClick() }
             pressable(this)
         }
 
     private fun softButton(text: String, onClick: () -> Unit): TextView =
-        label(text, 13f, cOrangeLo, bold = true).apply {
-            background = rounded(cSoft, 12)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+        label(text, 13f, cAcc, bold = true).apply {
+            background = rounded(cSoft, 30)
+            setPadding(dp(16), dp(9), dp(16), dp(9))
             isClickable = true
             setOnClickListener { onClick() }
             pressable(this)
         }
 
+    private fun card(radiusDp: Int = 26): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(cCard, radiusDp, cLine)
+        }
+
     private fun lp(w: Int, h: Int, top: Int = 0, bottom: Int = 0) =
         LinearLayout.LayoutParams(w, h).apply { topMargin = dp(top); bottomMargin = dp(bottom) }
+
+    private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+    private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
     private fun swapText(tv: TextView, text: String) {
         if (tv.text.toString() == text) return
@@ -188,10 +260,45 @@ class MainActivity : Activity() {
         if (v is ViewGroup) for (i in 0 until v.childCount) applyFont(v.getChildAt(i), regular, bold)
     }
 
+    private fun page(content: View): ScrollView =
+        ScrollView(this).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            setBackgroundColor(cBg)
+            addView(content, FrameLayout.LayoutParams(MATCH, WRAP))
+        }
+
+    private fun pageColumn(): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(20), dp(18), dp(20), dp(20))
+        }
+
+    private fun title(text: String): TextView =
+        label(text, 22f, cText, bold = true, gravity = Gravity.START or Gravity.CENTER_VERTICAL)
+
+    private fun flagEmoji(cc: String): String {
+        if (cc.length != 2) return ""
+        val a = cc.uppercase(Locale.US)
+        if (a[0] !in 'A'..'Z' || a[1] !in 'A'..'Z') return ""
+        return String(Character.toChars(0x1F1E6 + (a[0] - 'A'))) + String(Character.toChars(0x1F1E6 + (a[1] - 'A')))
+    }
+
+    private fun clock(ms: Long): String {
+        val s = (ms / 1000).coerceAtLeast(0)
+        return String.format(Locale.US, "%02d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+    }
+
+    private fun clockShort(secs: Long): String =
+        String.format(Locale.US, "%d:%02d:%02d", secs / 3600, (secs % 3600) / 60, secs % 60)
+
     // ------------------------------------------------------------------ UI
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyTheme()
+        regularTf = Typeface.createFromAsset(assets, "fonts/Vazirmatn-Regular.ttf")
+        boldTf = Typeface.createFromAsset(assets, "fonts/Vazirmatn-Bold.ttf")
         window.statusBarColor = cBg
         window.navigationBarColor = cBg
         var flags = 0
@@ -201,144 +308,46 @@ class MainActivity : Activity() {
         }
         window.decorView.systemUiVisibility = flags
 
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(dp(22), dp(20), dp(22), dp(24))
+        val home = buildHome()
+        val stats = buildStats()
+        val settings = buildSettings()
+        pages.add(home); pages.add(stats); pages.add(settings)
+
+        val host = FrameLayout(this)
+        for ((i, p) in pages.withIndex()) {
+            p.visibility = if (i == 0) View.VISIBLE else View.GONE
+            host.addView(p, FrameLayout.LayoutParams(MATCH, MATCH))
         }
 
-        // top bar: brand
-        val top = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        top.addView(View(this).apply { background = orangeGradient(6) }, LinearLayout.LayoutParams(dp(12), dp(12)).apply { marginStart = dp(8) })
-        top.addView(label("ShareNet", 20f, cText, bold = true))
-        top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        top.addView(ThemeToggle(this, dark).apply { setOnClickListener { toggleTheme() } })
-        content.addView(top, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, bottom = 6))
-
-        // update banner
-        updateText = label("", 13f, cText, bold = true, gravity = Gravity.START or Gravity.CENTER_VERTICAL)
-        updateAction = softButton("بروزرسانی") {}
-        updateCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = rounded(cCard, 16, cLine)
-            setPadding(dp(16), dp(10), dp(10), dp(10))
-            visibility = View.GONE
-            addView(updateText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(updateAction)
-        }
-        content.addView(updateCard, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 8, bottom = 4))
-
-        // main group
-        orb = OrbView(this, dark).apply {
-            setOnClickListener {
-                if (ProxyService.server != null) ProxyService.stop(this@MainActivity)
-                else if (ProxyService.usbDebuggingOn(this@MainActivity)) startWithCableCheck()
-                handler.postDelayed({ refresh() }, 250)
-            }
-        }
-        titleView = label("خاموشه", 28f, cText, bold = true)
-        subView = label("", 14f, cMute)
-        statDown = label("۰", 16f, cText, bold = true)
-        statUp = label("۰", 16f, cText, bold = true)
-        statConn = label("۰", 16f, cText, bold = true)
-        fun stat(valueView: TextView, name: String) = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            addView(valueView)
-            addView(label(name, 11f, cMute))
-        }
-        statsCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = rounded(cCard, 18, cLine)
-            setPadding(dp(8), dp(14), dp(8), dp(14))
-            visibility = View.GONE
-            addView(stat(statDown, "دانلود"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(stat(statUp, "آپلود"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(stat(statConn, "اتصال"), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        }
-        hintView = label("گوشی رو با کابل به کامپیوتر وصل کن", 13f, cMute)
-
-        mainGroup = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            addView(orb, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            addView(titleView, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 2))
-            addView(subView, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 4, bottom = 22))
-            addView(statsCard, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-            addView(hintView, lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 6))
-        }
-        content.addView(mainGroup, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 6))
-
-        // USB debugging gate
-        val gateBadge = label("!", 26f, cOrangeLo, bold = true).apply { background = rounded(cSoft, 28) }
-        gateCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = rounded(cCard, 22, cLine)
-            setPadding(dp(22), dp(26), dp(22), dp(22))
-            visibility = View.GONE
-            addView(gateBadge, LinearLayout.LayoutParams(dp(56), dp(56)))
-            addView(label("USB debugging خاموشه", 20f, cText, bold = true), lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 14))
-            addView(
-                label(
-                    "بدون اون، ShareNet کار نمی‌کنه. خیلی ساده روشنش می‌کنی:\n\n" +
-                        "۱) توی «درباره گوشی» روی «شماره بیلد» ۷ بار بزن\n" +
-                        "۲) وارد «گزینه‌های توسعه‌دهنده» شو\n" +
-                        "۳) USB debugging رو روشن کن",
-                    14f, cMute, gravity = Gravity.START
-                ),
-                lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 8, bottom = 18)
-            )
-            addView(primaryButton("باز کردن تنظیمات") { openDeveloperSettings() }, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)))
-        }
-        content.addView(gateCard, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 24))
-
-        // battery / background card
-        batteryCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = rounded(cSurface, 18, cLine)
-            elevation = dp(2).toFloat()
-            setPadding(dp(18), dp(16), dp(18), dp(16))
-            visibility = View.GONE
-            addView(label("وسط کار قطع نشه", 15f, cText, bold = true, gravity = Gravity.START))
-            addView(
-                label(
-                    "با قفل شدن گوشی، اندروید ممکنه برنامه رو ببنده. محدودیت باتری رو برای ShareNet بردار تا همیشه روشن بمونه.",
-                    12.5f, cMute, gravity = Gravity.START
-                ),
-                lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 4)
-            )
-            addView(
-                label(
-                    "گوشی شیائومی، اوپو، وان‌پلاس یا سامسونگ داری؟ توی تنظیمات برنامه، «اجرای خودکار» رو هم روشن کن.",
-                    11.5f, Color.parseColor("#A0A4B0"), gravity = Gravity.START
-                ),
-                lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 6, bottom = 12)
-            )
-            addView(primaryButton("برداشتن محدودیت") { askBatteryExemption() }, lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)))
-        }
-        content.addView(batteryCard, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, top = 22))
-
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
-            overScrollMode = View.OVER_SCROLL_NEVER
+        navBar = buildNav()
+        val navWrap = FrameLayout(this).apply {
             setBackgroundColor(cBg)
-            addView(content, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            setPadding(dp(16), dp(4), dp(16), dp(12))
+            addView(navBar, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER_HORIZONTAL))
         }
-        setContentView(scroll)
-        applyFont(
-            scroll,
-            Typeface.createFromAsset(assets, "fonts/Vazirmatn-Regular.ttf"),
-            Typeface.createFromAsset(assets, "fonts/Vazirmatn-Bold.ttf")
-        )
 
-        // entrance: the top-level blocks glide in one after another
-        for (i in 0 until content.childCount) {
-            val v = content.getChildAt(i)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(cBg)
+            addView(host, LinearLayout.LayoutParams(MATCH, 0, 1f))
+            addView(navWrap, LinearLayout.LayoutParams(MATCH, WRAP))
+        }
+        setContentView(root)
+        applyFont(root, regularTf, boldTf)
+        // numbers and addresses always read left to right
+        timerView.textDirection = View.TEXT_DIRECTION_LTR
+        ipTextView.textDirection = View.TEXT_DIRECTION_LTR
+        downView.textDirection = View.TEXT_DIRECTION_LTR
+        upView.textDirection = View.TEXT_DIRECTION_LTR
+        for (tv in listOf(stToday, stTimeToday, stWeek, stTimeWeek, stAll, stTimeAll, stSessions, weekTotalView)) {
+            tv.textDirection = View.TEXT_DIRECTION_LTR
+        }
+        selectTab(0, false)
+
+        // entrance: the top-level blocks of the home page glide in one after another
+        val homeCol = (home.getChildAt(0) as LinearLayout)
+        for (i in 0 until homeCol.childCount) {
+            val v = homeCol.getChildAt(i)
             if (v.visibility != View.VISIBLE) continue
             v.alpha = 0f
             v.translationY = dp(18).toFloat()
@@ -360,6 +369,452 @@ class MainActivity : Activity() {
                 setShown(updateCard, true)
             }
         }
+    }
+
+    // ---- bottom navigation pill
+    private fun buildNav(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            gravity = Gravity.CENTER
+            background = rounded(cCard, 34, cLine)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        val icons = intArrayOf(R.drawable.ic_home, R.drawable.ic_stats, R.drawable.ic_settings)
+        val names = arrayOf("خانه", "آمار", "تنظیمات")
+        for (i in 0..2) {
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                isClickable = true
+                setPadding(dp(14), 0, dp(14), 0)
+                setOnClickListener { selectTab(i, true) }
+                addView(icon(icons[i], cMute, 22).apply { tag = "icon" })
+                addView(
+                    label(names[i], 13f, cOnAcc, bold = true).apply {
+                        tag = "label"
+                        visibility = View.GONE
+                    },
+                    LinearLayout.LayoutParams(WRAP, WRAP).apply { marginStart = dp(8) }
+                )
+            }
+            pressable(item)
+            navItems.add(item)
+            bar.addView(item, LinearLayout.LayoutParams(WRAP, dp(48)).apply { marginStart = dp(2); marginEnd = dp(2) })
+        }
+        return bar
+    }
+
+    private fun styleNav() {
+        for ((i, item) in navItems.withIndex()) {
+            val active = i == tab
+            item.background = if (active) rounded(cAcc, 30) else null
+            val ic = item.findViewWithTag<ImageView>("icon")
+            ic?.setColorFilter(if (active) cOnAcc else cMute)
+            val lb = item.findViewWithTag<TextView>("label")
+            lb?.visibility = if (active) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun selectTab(i: Int, animate: Boolean) {
+        if (animate && i == tab) return
+        if (animate) TransitionManager.beginDelayedTransition(navBar)
+        tab = i
+        styleNav()
+        for ((k, p) in pages.withIndex()) {
+            if (k == i) {
+                p.visibility = View.VISIBLE
+                if (animate) {
+                    p.alpha = 0f
+                    p.animate().alpha(1f).setDuration(220).start()
+                } else {
+                    p.alpha = 1f
+                }
+            } else {
+                p.animate().cancel()
+                p.visibility = View.GONE
+            }
+        }
+        if (i == 1) fillStats()
+        if (i == 2) fillSettings()
+    }
+
+    // ---- home
+    private fun buildHome(): ScrollView {
+        val content = pageColumn()
+
+        // top bar: brand + theme switch
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        top.addView(
+            iconCircle(R.drawable.ic_bolt, cOnAcc, cAcc, 34, 18),
+            LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
+        )
+        top.addView(label("ShareNet", 19f, cText, bold = true))
+        top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        top.addView(
+            FrameLayout(this).apply {
+                background = rounded(cCard, 22, cLine)
+                addView(ThemeToggle(this@MainActivity, dark).apply { setOnClickListener { toggleTheme() } })
+            },
+            LinearLayout.LayoutParams(dp(44), dp(44))
+        )
+        content.addView(top, lp(MATCH, WRAP, bottom = 6))
+
+        // update banner
+        updateText = label("", 13f, cText, bold = true, gravity = Gravity.START or Gravity.CENTER_VERTICAL)
+        updateAction = softButton("بروزرسانی") {}
+        updateCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(cCard, 26, cLine)
+            setPadding(dp(18), dp(10), dp(10), dp(10))
+            visibility = View.GONE
+            addView(updateText, LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(updateAction)
+        }
+        content.addView(updateCard, lp(MATCH, WRAP, top = 8, bottom = 4))
+
+        // ---- main group
+        // card: flag + country + IP (shows the phone's state while sharing is off)
+        flagBox = label("●", 22f, cDim).apply { background = circleBg(cSoft) }
+        ipCountryView = label("ShareNet", 15f, cText, bold = true, gravity = Gravity.START)
+        ipTextView = label("", 12f, cMute, gravity = Gravity.START)
+        val refreshBtn = iconCircle(R.drawable.ic_refresh, cAcc, cSoft, 38, 18).apply {
+            isClickable = true
+            setOnClickListener { fetchIpInfo(true) }
+            pressable(this)
+        }
+        val infoCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(cCard, 40, cLine)
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            addView(flagBox, LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(12) })
+            addView(
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(ipCountryView)
+                    addView(ipTextView)
+                },
+                LinearLayout.LayoutParams(0, WRAP, 1f)
+            )
+            addView(refreshBtn)
+        }
+
+        statusChip = label("خاموشه", 13.5f, cMute, bold = true).apply {
+            background = rounded(cSoft, 30)
+            setPadding(dp(18), dp(7), dp(18), dp(7))
+        }
+        timerView = label("00:00:00", 52f, cDim, bold = true)
+        orb = OrbView(this, dark).apply {
+            setOnClickListener {
+                if (ProxyService.server != null) ProxyService.stop(this@MainActivity)
+                else if (ProxyService.usbDebuggingOn(this@MainActivity)) startWithCableCheck()
+                handler.postDelayed({ refresh() }, 250)
+            }
+        }
+        subView = label("", 13f, cMute)
+
+        downView = label("0 B/s", 15f, cText, bold = true, gravity = Gravity.START)
+        upView = label("0 B/s", 15f, cText, bold = true, gravity = Gravity.START)
+        fun rateCell(res: Int, name: String, value: TextView) = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            addView(iconCircle(res, cAcc, cAccSoft, 36, 18), LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(10) })
+            addView(
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(label(name, 11.5f, cMute, gravity = Gravity.START))
+                    addView(value)
+                }
+            )
+        }
+        val speedCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(cCard, 30, cLine)
+            setPadding(dp(8), dp(14), dp(8), dp(14))
+            addView(rateCell(R.drawable.ic_down, "دانلود", downView), LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(View(this@MainActivity).apply { setBackgroundColor(cLine) }, LinearLayout.LayoutParams(dp(1), dp(36)))
+            addView(rateCell(R.drawable.ic_up, "آپلود", upView), LinearLayout.LayoutParams(0, WRAP, 1f))
+        }
+        hintView = label("گوشی رو با کابل به کامپیوتر وصل کن", 12.5f, cMute)
+
+        mainGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(infoCard, lp(MATCH, WRAP, top = 6))
+            addView(statusChip, lp(WRAP, WRAP, top = 22))
+            addView(timerView, lp(WRAP, WRAP, top = 4))
+            addView(orb, lp(WRAP, WRAP, top = 0))
+            addView(subView, lp(WRAP, WRAP, top = 0, bottom = 18))
+            addView(speedCard, lp(MATCH, WRAP))
+            addView(hintView, lp(WRAP, WRAP, top = 10))
+        }
+        content.addView(mainGroup, lp(MATCH, WRAP, top = 2))
+
+        // USB debugging gate
+        gateCard = card(30).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(22), dp(26), dp(22), dp(22))
+            visibility = View.GONE
+            addView(label("!", 26f, cAcc, bold = true).apply { background = circleBg(cSoft) }, LinearLayout.LayoutParams(dp(56), dp(56)))
+            addView(label("USB debugging خاموشه", 20f, cText, bold = true), lp(WRAP, WRAP, top = 14))
+            addView(
+                label(
+                    "بدون اون، ShareNet کار نمی‌کنه. خیلی ساده روشنش می‌کنی:\n\n" +
+                        "۱) توی «درباره گوشی» روی «شماره بیلد» ۷ بار بزن\n" +
+                        "۲) وارد «گزینه‌های توسعه‌دهنده» شو\n" +
+                        "۳) USB debugging رو روشن کن",
+                    14f, cMute, gravity = Gravity.START
+                ),
+                lp(MATCH, WRAP, top = 8, bottom = 18)
+            )
+            addView(primaryButton("باز کردن تنظیمات") { openDeveloperSettings() }, lp(MATCH, dp(52)))
+        }
+        content.addView(gateCard, lp(MATCH, WRAP, top = 24))
+
+        // battery / background card
+        batteryCard = card(26).apply {
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            visibility = View.GONE
+            addView(label("وسط کار قطع نشه", 15f, cText, bold = true, gravity = Gravity.START))
+            addView(
+                label(
+                    "با قفل شدن گوشی، اندروید ممکنه برنامه رو ببنده. محدودیت باتری رو برای ShareNet بردار تا همیشه روشن بمونه.",
+                    12.5f, cMute, gravity = Gravity.START
+                ),
+                lp(MATCH, WRAP, top = 4)
+            )
+            addView(
+                label(
+                    "گوشی شیائومی، اوپو، وان‌پلاس یا سامسونگ داری؟ توی تنظیمات برنامه، «اجرای خودکار» رو هم روشن کن.",
+                    11.5f, cDim, gravity = Gravity.START
+                ),
+                lp(MATCH, WRAP, top = 6, bottom = 12)
+            )
+            addView(primaryButton("برداشتن محدودیت") { askBatteryExemption() }, lp(MATCH, dp(48)))
+        }
+        content.addView(batteryCard, lp(MATCH, WRAP, top = 16))
+
+        return page(content)
+    }
+
+    // ---- statistics
+    private fun miniStat(name: String, res: Int): Pair<LinearLayout, TextView> {
+        val v = label("0", 14.5f, cText, bold = true).apply {
+            background = rounded(cInset, 20)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        val box = card(24).apply {
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            addView(
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(icon(res, cAcc, 18))
+                    addView(label(name, 12.5f, cMute, gravity = Gravity.START), LinearLayout.LayoutParams(WRAP, WRAP).apply { marginStart = dp(8) })
+                }
+            )
+            addView(v, lp(MATCH, WRAP, top = 10))
+        }
+        return Pair(box, v)
+    }
+
+    private fun statsRow(a: LinearLayout, b: View): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(a, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(5) })
+            addView(b, LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(5) })
+        }
+
+    private fun buildStats(): ScrollView {
+        val col = pageColumn()
+        col.addView(title("آمار"), lp(MATCH, WRAP, bottom = 12))
+
+        weekTotalView = label("0 B", 15f, cAcc, bold = true, gravity = Gravity.START)
+        chart = BarChartView(this, cAcc, cSoft, cLine, cText, cMute, regularTf, boldTf)
+        val chartCard = card(30).apply {
+            setPadding(dp(18), dp(16), dp(18), dp(8))
+            addView(
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(label("مصرف ۷ روز اخیر", 14f, cText, bold = true, gravity = Gravity.START), LinearLayout.LayoutParams(0, WRAP, 1f))
+                    addView(weekTotalView)
+                }
+            )
+            addView(chart, lp(MATCH, WRAP, top = 6))
+        }
+        col.addView(chartCard, lp(MATCH, WRAP, bottom = 10))
+
+        val (c1, v1) = miniStat("مصرف امروز", R.drawable.ic_down); stToday = v1
+        val (c2, v2) = miniStat("اتصال امروز", R.drawable.ic_clock); stTimeToday = v2
+        val (c3, v3) = miniStat("مصرف هفته", R.drawable.ic_stats); stWeek = v3
+        val (c4, v4) = miniStat("اتصال هفته", R.drawable.ic_clock); stTimeWeek = v4
+        val (c5, v5) = miniStat("کل مصرف", R.drawable.ic_stats); stAll = v5
+        val (c6, v6) = miniStat("کل زمان اتصال", R.drawable.ic_clock); stTimeAll = v6
+        val (c7, v7) = miniStat("تعداد اتصال‌ها", R.drawable.ic_bolt); stSessions = v7
+        col.addView(statsRow(c1, c2), lp(MATCH, WRAP, bottom = 10))
+        col.addView(statsRow(c3, c4), lp(MATCH, WRAP, bottom = 10))
+        col.addView(statsRow(c5, c6), lp(MATCH, WRAP, bottom = 10))
+
+        val resetBox = label("پاک کردن آمار", 13.5f, cErr, bold = true).apply {
+            background = rounded(cCard, 24, cLine)
+            isClickable = true
+            setOnClickListener {
+                android.app.AlertDialog.Builder(this@MainActivity)
+                    .setTitle("پاک کردن آمار")
+                    .setMessage("همه‌ی آمار مصرف و زمان اتصال پاک می‌شه. مطمئنی؟")
+                    .setPositiveButton("پاک کن") { _, _ ->
+                        UsageStore.reset(this@MainActivity)
+                        fillStats()
+                    }
+                    .setNegativeButton("نه", null)
+                    .show()
+            }
+            pressable(this)
+        }
+        col.addView(statsRow(c7, resetBox), lp(MATCH, dp(96)).apply { bottomMargin = dp(10) })
+        col.addView(label("آمار فقط روی همین گوشی ذخیره می‌شه", 11f, cDim), lp(MATCH, WRAP, top = 4))
+        return page(col)
+    }
+
+    private fun fillStats() {
+        val s = UsageStore.snapshot(this)
+        chart.setItems(s.bars.map { b ->
+            BarChartView.Item(
+                b.label, b.frac,
+                when {
+                    b.bytes <= 0L -> ""
+                    b.bytes < 1048576L -> "<1M"
+                    b.bytes < 1073741824L -> String.format(Locale.US, "%.0fM", b.bytes / 1048576.0)
+                    else -> String.format(Locale.US, "%.1fG", b.bytes / 1073741824.0)
+                },
+                b.today
+            )
+        })
+        weekTotalView.text = fmt(s.weekBytes)
+        stToday.text = fmt(s.todayBytes)
+        stTimeToday.text = clockShort(s.todaySecs)
+        stWeek.text = fmt(s.weekBytes)
+        stTimeWeek.text = clockShort(s.weekSecs)
+        stAll.text = fmt(s.allBytes)
+        stTimeAll.text = clockShort(s.allSecs)
+        stSessions.text = s.sessions.toString()
+    }
+
+    // ---- settings
+    private fun buildSettings(): ScrollView {
+        val col = pageColumn()
+        col.addView(title("تنظیمات"), lp(MATCH, WRAP, bottom = 12))
+
+        // appearance
+        val pref = getSharedPreferences("ui", Context.MODE_PRIVATE).getInt("theme", 0)
+        val current = when (pref) { 1 -> 1; 3 -> 3; else -> 2 }
+        fun themeChip(text: String, value: Int) = label(text, 13f, if (current == value) cOnAcc else cAcc, bold = true).apply {
+            background = rounded(if (current == value) cAcc else cSoft, 30)
+            setPadding(dp(8), dp(11), dp(8), dp(11))
+            isClickable = true
+            setOnClickListener { if (current != value) setThemePref(value) }
+            pressable(this)
+        }
+        val themeCard = card(28).apply {
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            addView(label("ظاهر برنامه", 15f, cText, bold = true, gravity = Gravity.START))
+            addView(
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    addView(themeChip("تیره", 2), LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(4) })
+                    addView(themeChip("روشن", 1), LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(4); marginEnd = dp(4) })
+                    addView(themeChip("مثل گوشی", 3), LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginStart = dp(4) })
+                },
+                lp(MATCH, WRAP, top = 12)
+            )
+        }
+        col.addView(themeCard, lp(MATCH, WRAP, bottom = 10))
+
+        // background running
+        batteryStatus = label("", 12.5f, cMute, gravity = Gravity.START)
+        batteryButton = primaryButton("برداشتن محدودیت") { askBatteryExemption() }
+        val batCard = card(28).apply {
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            addView(label("اجرا در پس‌زمینه", 15f, cText, bold = true, gravity = Gravity.START))
+            addView(batteryStatus, lp(MATCH, WRAP, top = 6, bottom = 12))
+            addView(batteryButton, lp(MATCH, dp(48)))
+        }
+        col.addView(batCard, lp(MATCH, WRAP, bottom = 10))
+
+        // USB debugging
+        val usbCard = card(28).apply {
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            addView(label("USB debugging", 15f, cText, bold = true, gravity = Gravity.START))
+            addView(
+                label("ShareNet فقط وقتی کار می‌کنه که USB debugging روشن باشه و گوشی با کابل به کامپیوتر وصل باشه.", 12.5f, cMute, gravity = Gravity.START),
+                lp(MATCH, WRAP, top = 6, bottom = 12)
+            )
+            addView(softButton("باز کردن تنظیمات توسعه‌دهنده") { openDeveloperSettings() }, lp(MATCH, WRAP))
+        }
+        col.addView(usbCard, lp(MATCH, WRAP, bottom = 10))
+
+        // about
+        val ver = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (e: Exception) { "" }
+        val aboutCard = card(28).apply {
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            addView(label("درباره ShareNet", 15f, cText, bold = true, gravity = Gravity.START))
+            addView(label("نسخه $ver", 12.5f, cMute, gravity = Gravity.START), lp(MATCH, WRAP, top = 6))
+            addView(label("ورود و ثبت‌نام نداره؛ همه‌چیز روی همین گوشی می‌مونه.", 12.5f, cMute, gravity = Gravity.START), lp(MATCH, WRAP, top = 2))
+        }
+        col.addView(aboutCard, lp(MATCH, WRAP))
+        return page(col)
+    }
+
+    private fun fillSettings() {
+        val ok = batteryExempt()
+        batteryStatus.text = if (ok) "محدودیت باتری برداشته شده و ShareNet وسط کار قطع نمی‌شه."
+        else "اندروید ممکنه با قفل شدن گوشی برنامه رو ببنده. محدودیت باتری رو بردار."
+        batteryButton.visibility = if (ok) View.GONE else View.VISIBLE
+    }
+
+    // ---- public IP + country flag of the phone's connection
+    private fun fetchIpInfo(force: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (ipBusy) return
+        if (!force && ipFetchedAt != 0L && now - ipFetchedAt < 120_000L) return
+        ipBusy = true
+        Thread {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = URL("https://ipwho.is/?fields=success,ip,country,country_code").openConnection() as HttpURLConnection
+                conn.connectTimeout = 7000
+                conn.readTimeout = 7000
+                if (conn.responseCode == 200) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText().take(4096) }
+                    val j = JSONObject(body)
+                    if (j.optBoolean("success", false)) {
+                        val ip = j.optString("ip", "")
+                        val okIp = ip.length in 3..45 && ip.all { it.isDigit() || it == '.' || it == ':' || it in 'a'..'f' || it in 'A'..'F' }
+                        val country = j.optString("country", "").filter { !it.isISOControl() }.take(60)
+                        val cc = j.optString("country_code", "").filter { it in 'A'..'Z' || it in 'a'..'z' }.take(2)
+                        if (okIp) {
+                            ipText = ip
+                            ipCountry = country
+                            ipCc = cc
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // offline: keep what we had
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
+                ipFetchedAt = SystemClock.elapsedRealtime()
+                ipBusy = false
+            }
+            runOnUiThread { refresh() }
+        }.start()
     }
 
     private fun startUpdate(info: UpdateInfo) {
@@ -477,6 +932,8 @@ class MainActivity : Activity() {
         }
         // the card shows only while Android may still kill us in the background
         setShown(batteryCard, adbOn && !batteryExempt())
+        if (tab == 1) fillStats()
+        if (tab == 2) fillSettings()
         if (!adbOn) return
 
         val s = ProxyService.server
@@ -484,26 +941,72 @@ class MainActivity : Activity() {
         if (lastRunning != running) {
             lastRunning = running
             orb.setOn(running)
-            setShown(statsCard, running)
             setShown(hintView, !running)
+            if (running) fetchIpInfo(true)
         }
-        swapText(titleView, if (running) "روشنه" else "خاموشه")
+        statusChip.text = if (running) "روشنه" else "خاموشه"
+        statusChip.setTextColor(if (running) cAcc else cMute)
+        statusChip.background = rounded(if (running) cAccSoft else cSoft, 30)
         swapText(subView, if (running) "کامپیوتر می‌تونه از اینترنت گوشی استفاده کنه" else "برای شروع روی دکمه بزن")
-        titleView.setTextColor(if (running) cOrangeLo else cText)
+        timerView.setTextColor(if (running) cText else cDim)
+
         if (s != null) {
-            statDown.text = fmt(s.bytesDown.get())
-            statUp.text = fmt(s.bytesUp.get())
-            statConn.text = fa(s.activeConnections.get().toLong())
+            val started = ProxyService.startedAtMs
+            timerView.text = if (started > 0L) clock(SystemClock.elapsedRealtime() - started) else "00:00:00"
+
+            // live speed from the byte counters
+            val now = SystemClock.elapsedRealtime()
+            val up = s.bytesUp.get()
+            val down = s.bytesDown.get()
+            if (rateServer === s && now > rateT) {
+                val dt = (now - rateT) / 1000.0
+                upView.text = fmtRate(((up - rateUp).coerceAtLeast(0L)) / dt)
+                downView.text = fmtRate(((down - rateDown).coerceAtLeast(0L)) / dt)
+            } else {
+                upView.text = fmtRate(0.0)
+                downView.text = fmtRate(0.0)
+            }
+            rateServer = s; rateUp = up; rateDown = down; rateT = now
+
+            // flag + country + IP
+            fetchIpInfo(false)
+            val emoji = flagEmoji(ipCc)
+            if (ipText.isNotEmpty()) {
+                flagBox.text = if (emoji.isNotEmpty()) emoji else "●"
+                flagBox.setTextColor(if (emoji.isNotEmpty()) cText else cAcc)
+                ipCountryView.text = if (ipCountry.isNotEmpty()) ipCountry else "آیپی گوشی"
+                ipTextView.text = ipText
+            } else {
+                flagBox.text = "●"
+                flagBox.setTextColor(cAcc)
+                ipCountryView.text = "در حال گرفتن آیپی…"
+                ipTextView.text = ""
+            }
+        } else {
+            rateServer = null
+            timerView.text = "00:00:00"
+            upView.text = fmtRate(0.0)
+            downView.text = fmtRate(0.0)
+            flagBox.text = "●"
+            flagBox.setTextColor(cDim)
+            ipCountryView.text = "اشتراک خاموشه"
+            ipTextView.text = "منتظر دکمه"
         }
     }
 
     private fun fa(n: Long): String =
         n.toString().map { if (it in '0'..'9') ('۰' + (it - '0')) else it }.joinToString("")
 
+    private fun fmtRate(bps: Double): String = when {
+        bps < 1024.0 -> String.format(Locale.US, "%.0f B/s", bps)
+        bps < 1048576.0 -> String.format(Locale.US, "%.0f KB/s", bps / 1024.0)
+        else -> String.format(Locale.US, "%.1f MB/s", bps / 1048576.0)
+    }
+
     private fun fmt(b: Long): String = when {
-        b < 1024 -> "${fa(b)} B"
-        b < 1024 * 1024 -> "${fa(b / 1024)} KB"
-        b < 1024L * 1024 * 1024 -> String.format(java.util.Locale.US, "%.1f MB", b / 1048576.0)
-        else -> String.format(java.util.Locale.US, "%.2f GB", b / 1073741824.0)
+        b < 1024 -> "$b B"
+        b < 1024 * 1024 -> "${b / 1024} KB"
+        b < 1024L * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", b / 1048576.0)
+        else -> String.format(Locale.US, "%.2f GB", b / 1073741824.0)
     }
 }

@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.BatteryManager
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 
 class ProxyService : Service() {
 
@@ -25,6 +26,9 @@ class ProxyService : Service() {
 
         @Volatile var server: Socks5Server? = null
         @Volatile var udp: UdpGateway? = null
+
+        /** SystemClock.elapsedRealtime() when sharing started (0 = not running); drives the timer. */
+        @Volatile var startedAtMs: Long = 0L
 
         fun start(c: Context) {
             val i = Intent(c, ProxyService::class.java)
@@ -56,6 +60,56 @@ class ProxyService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
 
+    // ---- usage statistics (saved on the phone, see UsageStore)
+    private var tracker: Thread? = null
+    @Volatile private var trackerRun = false
+    private val trackLock = Any()
+    private var trkUp = 0L
+    private var trkDown = 0L
+    private var trkT = 0L
+    private var trkAccMs = 0L
+
+    /** Write what was shared since the last call into the statistics. */
+    private fun flushUsage() {
+        synchronized(trackLock) {
+            val s = server ?: return
+            val now = SystemClock.elapsedRealtime()
+            val up = s.bytesUp.get()
+            val down = s.bytesDown.get()
+            val du = (up - trkUp).coerceAtLeast(0L)
+            val dd = (down - trkDown).coerceAtLeast(0L)
+            trkUp = up
+            trkDown = down
+            trkAccMs += (now - trkT).coerceIn(0L, 60_000L)
+            trkT = now
+            val secs = trkAccMs / 1000
+            trkAccMs -= secs * 1000
+            UsageStore.add(applicationContext, du, dd, secs)
+        }
+    }
+
+    private fun startTracker() {
+        if (tracker != null) return
+        synchronized(trackLock) {
+            trkUp = 0L
+            trkDown = 0L
+            trkT = SystemClock.elapsedRealtime()
+            trkAccMs = 0L
+        }
+        UsageStore.newSession(applicationContext)
+        trackerRun = true
+        val t = Thread {
+            while (trackerRun) {
+                try { Thread.sleep(5000) } catch (e: InterruptedException) { break }
+                if (!trackerRun) break
+                try { flushUsage() } catch (e: Exception) { /* statistics must never stop sharing */ }
+            }
+        }
+        t.isDaemon = true
+        tracker = t
+        t.start()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -79,6 +133,7 @@ class ProxyService : Service() {
                 val s = Socks5Server(PORT)
                 s.start()
                 server = s
+                startedAtMs = SystemClock.elapsedRealtime()
             } catch (e: Exception) {
                 stopSelf()
                 return START_NOT_STICKY
@@ -97,6 +152,7 @@ class ProxyService : Service() {
                 }
             }
         }
+        if (server != null) startTracker()
         if (wakeLock == null) {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sharenet:proxy").apply {
@@ -154,6 +210,11 @@ class ProxyService : Service() {
     }
 
     override fun onDestroy() {
+        trackerRun = false
+        tracker?.interrupt()
+        tracker = null
+        try { flushUsage() } catch (e: Exception) { /* ignore */ }
+        startedAtMs = 0L
         udp?.stop()
         udp = null
         server?.stop()

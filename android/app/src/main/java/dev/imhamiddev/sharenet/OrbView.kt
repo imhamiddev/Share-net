@@ -22,8 +22,10 @@ class OrbView(context: Context, private val dark: Boolean = false) : View(contex
     private val orange = Color.parseColor("#FF7A1A")
     private val orangeHi = Color.parseColor("#FFA040")
     private val orangeLo = Color.parseColor("#FF6200")
-    private val offFill = Color.parseColor(if (dark) "#2C2118" else "#FFF1E5")
-    private val offIcon = orange // the power icon is orange in both states (white on the orange disc when on)
+    private val offFill = Color.parseColor(if (dark) "#1B1B1E" else "#ECECF0")
+    private val ringLine = Color.parseColor(if (dark) "#2A2A2E" else "#D8D8DE")
+    private val onIcon = Color.parseColor("#190C00") // dark glyph on the solid orange button
+    private val offIcon = orange
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val argb = ArgbEvaluator()
@@ -117,7 +119,7 @@ class OrbView(context: Context, private val dark: Boolean = false) : View(contex
     override fun onDraw(c: Canvas) {
         val cx = width / 2f
         val cy = height / 2f
-        val r = min(width, height) / 2f * 0.58f
+        val r = min(width, height) / 2f * 0.56f
 
         // breathing rings (faint when off, stronger when on)
         paint.style = Paint.Style.STROKE
@@ -125,44 +127,53 @@ class OrbView(context: Context, private val dark: Boolean = false) : View(contex
         paint.color = orange
         for (i in 0..1) {
             val ph = (pulse + i * 0.5f) % 1f
-            val a = (1f - ph) * (0.10f + 0.28f * t)
+            val a = (1f - ph) * (0.10f + 0.30f * t)
             paint.alpha = (a * 255).toInt()
-            c.drawCircle(cx, cy, r + ph * r * 0.55f, paint)
+            c.drawCircle(cx, cy, r * 1.12f + ph * r * 0.5f, paint)
         }
 
         // soft halo
         paint.style = Paint.Style.FILL
         paint.alpha = 255
-        val haloA = (0.30f * t * 255).toInt()
+        val haloA = (0.34f * t * 255).toInt()
         paint.shader = RadialGradient(
-            cx, cy, r * 1.45f,
+            cx, cy, r * 1.7f,
             intArrayOf(Color.argb(haloA, 255, 122, 26), Color.TRANSPARENT), null, Shader.TileMode.CLAMP
         )
-        c.drawCircle(cx, cy, r * 1.45f, paint)
+        c.drawCircle(cx, cy, r * 1.7f, paint)
         paint.shader = null
 
-        // body: grey when off, orange gradient when on
-        paint.setShadowLayer(dp(18f), 0f, dp(8f), Color.argb((70 + 60 * t).toInt(), 120, 80, 40))
+        // two still rings around the button, like the reference design
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = dp(1f)
+        paint.color = argb.evaluate(t, ringLine, orange) as Int
+        paint.alpha = (255 * (0.55f + 0.1f * t)).toInt()
+        c.drawCircle(cx, cy, r * 1.42f, paint)
+        paint.strokeWidth = dp(1.5f)
+        paint.alpha = (255 * (0.35f + 0.45f * t)).toInt()
+        c.drawCircle(cx, cy, r * 1.22f, paint)
+        paint.style = Paint.Style.FILL
+        paint.color = orange
+        paint.alpha = (255 * 0.10f * t).toInt()
+        c.drawCircle(cx, cy, r * 1.22f, paint)
+        paint.alpha = 255
+
+        // the button: dark when off, solid orange when on
         paint.color = offFill
         paint.alpha = ((1f - t) * 255).toInt()
         c.drawCircle(cx, cy, r, paint)
-        paint.clearShadowLayer()
-        paint.setShadowLayer(dp(22f), 0f, dp(10f), Color.argb((120 * t).toInt(), 255, 106, 0))
-        paint.shader = android.graphics.LinearGradient(
-            cx - r, cy - r, cx + r, cy + r, orangeHi, orangeLo, Shader.TileMode.CLAMP
-        )
+        paint.alpha = 255
+        paint.color = orange
         paint.alpha = (t * 255).toInt()
         c.drawCircle(cx, cy, r, paint)
-        paint.shader = null
-        paint.clearShadowLayer()
+        paint.alpha = 255
 
         // power glyph
-        val ri = r * 0.36f
+        val ri = r * 0.38f
         paint.style = Paint.Style.STROKE
         paint.strokeCap = Paint.Cap.ROUND
         paint.strokeWidth = dp(5f)
-        paint.alpha = 255
-        paint.color = argb.evaluate(t, offIcon, Color.WHITE) as Int
+        paint.color = argb.evaluate(t, offIcon, onIcon) as Int
         val oy = ri * 0.06f
         c.drawArc(RectF(cx - ri, cy - ri + oy, cx + ri, cy + ri + oy), -50f, 280f, false, paint)
         c.drawLine(cx, cy - ri * 1.05f, cx, cy - ri * 0.08f, paint)
@@ -170,7 +181,7 @@ class OrbView(context: Context, private val dark: Boolean = false) : View(contex
     }
 
     override fun onMeasure(w: Int, h: Int) {
-        val size = dp(250f).toInt()
+        val size = dp(270f).toInt()
         setMeasuredDimension(resolveSize(size, w), resolveSize(size, h))
     }
 }
