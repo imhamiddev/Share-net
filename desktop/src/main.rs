@@ -6,6 +6,7 @@ mod lnk;
 mod relay;
 mod settings;
 mod singbox;
+mod apps;
 mod dl;
 mod pool;
 mod tray;
@@ -42,6 +43,11 @@ static POOL: Mutex<Option<Arc<pool::Pool>>> = Mutex::new(None);
 /// local ports of phone number i: its SOCKS proxy and its UDP gateway
 const POOL_SOCKS_BASE: u16 = 11080;
 const POOL_GW_BASE: u16 = 17300;
+/// sing-box's local control API (tells which program uses which phone)
+const API_PORT: u16 = 19099;
+static API: Mutex<Option<apps::Api>> = Mutex::new(None);
+/// Speed and usage of a one-phone connection, for the phones page: (name, up/s, down/s, bytes).
+static SINGLE: Mutex<Option<(String, f64, f64, u64)>> = Mutex::new(None);
 
 fn current_pool() -> Option<Arc<pool::Pool>> {
     POOL.lock().unwrap().clone()
@@ -53,7 +59,7 @@ fn primary_port() -> u16 {
         Some(p) => p
             .backends
             .iter()
-            .find(|b| b.alive.load(Ordering::SeqCst))
+            .find(|b| b.usable())
             .or_else(|| p.backends.first())
             .map(|b| b.socks)
             .unwrap_or(PORT),
@@ -636,6 +642,7 @@ fn kill_tunnel(st: &AppState) {
     if let Some(r) = st.relay.lock().unwrap().take() {
         r.stop();
     }
+    *API.lock().unwrap() = None;
 }
 
 fn tunnel_alive(st: &AppState) -> bool {
@@ -771,22 +778,66 @@ fn spawn_tunnel(t2p: &Path, udp: bool) -> Result<Child, String> {
         .map_err(|e| format!("اجرای تونل ناموفق بود: {e}"))
 }
 
+/// Programs pinned to a phone, as (program path, phone number in this pool).
+fn pins_for(cfg: &Settings, pool: &pool::Pool) -> Vec<(String, usize)> {
+    cfg.app_pins
+        .iter()
+        .filter_map(|(path, serial)| pool.backends.iter().position(|b| &b.serial == serial).map(|i| (path.clone(), i)))
+        .collect()
+}
+
+fn random_secret() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut out = String::new();
+    for k in 0..3u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(nanos ^ k);
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
 /// Split-tunnel engine: our relay in front of the phone + sing-box deciding per program.
 fn start_split(st: &AppState, cfg: &Settings, pool: Arc<pool::Pool>) -> Result<Child, String> {
     let sb = find_tool("sing-box.exe")?;
-    let relay = relay::Relay::start(RELAY_PORT, pool)
+    let n = pool.backends.len();
+    let relay = relay::Relay::start(RELAY_PORT, pool.clone())
         .map_err(|e| format!("پورت {RELAY_PORT} آزاد نیست ({e}). برنامه دیگه‌ای ازش استفاده می‌کنه؟"))?;
+    // with several phones every phone also gets its own door, for programs moved to that phone
+    let mut phone_ports: Vec<u16> = Vec::new();
+    if n > 1 {
+        for i in 0..n.min(8) {
+            let port = RELAY_PORT + 1 + i as u16;
+            if let Err(e) = relay.listen(port, Some(i)) {
+                relay.stop();
+                return Err(format!("پورت {port} آزاد نیست ({e}). برنامه دیگه‌ای ازش استفاده می‌کنه؟"));
+            }
+            phone_ports.push(port);
+        }
+    }
     *st.relay.lock().unwrap() = Some(relay);
 
     let dir = settings::data_dir().unwrap_or_else(std::env::temp_dir);
     let _ = std::fs::create_dir_all(&dir);
     let cfg_path = dir.join("singbox.json");
     let log_path = dir.join("singbox.log");
+    let pin_dir = dir.join("pins");
+    if !phone_ports.is_empty() {
+        singbox::write_pins(&pin_dir, &pins_for(cfg, &pool), phone_ports.len());
+    }
+    let secret = random_secret();
     // without a program list "split_mode 2" simply means: everything goes through the phones
-    let (mode, apps): (u8, Vec<String>) =
+    let (mode, listed): (u8, Vec<String>) =
         if matches!(cfg.split_mode, 1 | 2) { (cfg.split_mode, cfg.blocked_apps.clone()) } else { (2, Vec::new()) };
-    std::fs::write(&cfg_path, singbox::config(mode, &apps, RELAY_PORT))
+    let extra = singbox::Extra { phone_ports: &phone_ports, pin_dir: &pin_dir, api: Some((API_PORT, secret.as_str())) };
+    std::fs::write(&cfg_path, singbox::config(mode, &listed, RELAY_PORT, &extra))
         .map_err(|e| format!("ساخت فایل تنظیمات ناموفق بود: {e}"))?;
+    *API.lock().unwrap() = Some(apps::Api { port: API_PORT, secret });
     let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
 
@@ -1091,9 +1142,7 @@ fn stop_phone() {
 /// The user (or a limit) ends the connection on purpose: nothing may stay blocked afterwards,
 /// not even by the kill switch.
 fn full_disconnect(st: &AppState) {
-    if let Some(j) = DL_JOB.lock().unwrap().as_ref() {
-        j.cancel();
-    }
+    dl::pause_all();
     usage::save(); // write the statistics down before anything is torn down
     st.expected.store(false, Ordering::SeqCst);
     kill_tunnel(st);
@@ -1543,90 +1592,285 @@ fn fmt_bytes(n: u64) -> String {
     }
 }
 
-/// The multi-phone download in progress (or the last one).
-static DL_JOB: Mutex<Option<Arc<dl::Job>>> = Mutex::new(None);
-
-struct DlUi {
+/// One row of the download list, as plain data (it travels from the worker thread to the window).
+struct DlRow {
+    id: u64,
+    name: String,
+    /// 0 waiting, 1 running, 2 done, 3 failed, 4 cancelled, 5 paused
     state: i32,
-    file: String,
     progress: f32,
     size: String,
     speed: String,
-    error: String,
-    phones: Vec<(String, String, f32)>,
+    detail: String,
+    category: i32,
 }
 
-fn apply_dl(ui: &MainWindow, d: DlUi) {
-    ui.set_dl_state(d.state);
-    ui.set_dl_file(d.file.into());
-    ui.set_dl_progress(d.progress);
-    ui.set_dl_size(d.size.into());
-    ui.set_dl_speed(d.speed.into());
-    ui.set_dl_error(d.error.into());
-    let items: Vec<DlPhone> = d
-        .phones
-        .into_iter()
-        .map(|(name, speed, frac)| DlPhone { name: name.into(), speed: speed.into(), frac })
-        .collect();
-    ui.set_dl_phones(ModelRc::new(VecModel::from(items)));
+static DL_SNAP: Mutex<Vec<DlRow>> = Mutex::new(Vec::new());
+
+fn dl_ui_state(st: u8) -> i32 {
+    match st {
+        dl::QUEUED => 0,
+        dl::DONE => 2,
+        dl::FAILED => 3,
+        dl::CANCELLED => 4,
+        dl::PAUSED => 5,
+        _ => 1,
+    }
 }
 
-/// Once a second: how far the download is and how fast every phone delivers.
-fn watch_dl(weak: Weak<MainWindow>, job: Arc<dl::Job>) {
+/// The phones that can carry downloads right now: (name, local proxy port).
+fn dl_phones() -> Vec<(String, u16)> {
+    match current_pool() {
+        Some(p) => p.backends.iter().filter(|b| b.usable()).map(|b| (b.name.clone(), b.socks)).collect(),
+        None => vec![("گوشی".to_string(), PORT)],
+    }
+}
+
+fn fmt_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} ثانیه")
+    } else if secs < 3600 {
+        format!("{} دقیقه", secs / 60)
+    } else {
+        format!("{} ساعت و {} دقیقه", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// Once a second: starts the next download of the queue, keeps the saved list up to date and
+/// works out how far every download is and how fast each phone delivers.
+fn spawn_dl_thread(sh: Arc<Shared>) {
     std::thread::spawn(move || {
-        let mut prev: Vec<u64> = vec![0; job.phones.len()];
-        let mut last_done = 0u64;
-        let mut smooth = 0.0f64;
-        let mut smooth_ph: Vec<f64> = vec![0.0; job.phones.len()];
+        // job id -> (bytes at the last look, smoothed speed)
+        let mut rates: std::collections::HashMap<u64, (u64, f64)> = std::collections::HashMap::new();
+        // (job id, phone number) -> (bytes at the last look, smoothed speed)
+        let mut ph_rates: std::collections::HashMap<(u64, usize), (u64, f64)> = std::collections::HashMap::new();
         let mut t = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(1000));
-            let st = job.state.load(Ordering::SeqCst);
+            let cfg = sh.st.settings.lock().unwrap().clone();
+            dl::set_config(&cfg.dl_dir, cfg.dl_sort);
+            if tunnel_alive(&sh.st) && !sh.busy.load(Ordering::SeqCst) {
+                dl::schedule(&dl_phones(), cfg.dl_mode);
+            }
+            dl::save_if_dirty();
+
             let now = Instant::now();
             let dt = now.duration_since(t).as_secs_f64().max(0.2);
             t = now;
-            let done = job.done.load(Ordering::SeqCst);
-            let total = job.total.load(Ordering::SeqCst);
-            let inst = done.saturating_sub(last_done) as f64 / dt;
-            last_done = done;
-            smooth = if smooth == 0.0 { inst } else { smooth * 0.6 + inst * 0.4 };
-            let mut rates: Vec<f64> = Vec::new();
-            for (i, p) in job.phones.iter().enumerate() {
-                let b = p.bytes.load(Ordering::SeqCst);
-                let r = b.saturating_sub(prev[i]) as f64 / dt;
-                prev[i] = b;
-                smooth_ph[i] = if smooth_ph[i] == 0.0 { r } else { smooth_ph[i] * 0.6 + r * 0.4 };
-                rates.push(smooth_ph[i]);
+            let jobs = dl::jobs();
+            let ids: Vec<u64> = jobs.iter().map(|j| j.id).collect();
+            rates.retain(|id, _| ids.contains(id));
+            ph_rates.retain(|(id, _), _| ids.contains(id));
+            let mut rows: Vec<DlRow> = Vec::new();
+            for j in &jobs {
+                let st = j.state.load(Ordering::SeqCst);
+                let total = j.total.load(Ordering::SeqCst);
+                let done = j.done.load(Ordering::SeqCst);
+                let active = j.is_active();
+                let e = rates.entry(j.id).or_insert((done, 0.0));
+                let inst = if active { done.saturating_sub(e.0) as f64 / dt } else { 0.0 };
+                e.0 = done;
+                e.1 = if !active { 0.0 } else if e.1 == 0.0 { inst } else { e.1 * 0.6 + inst * 0.4 };
+                let rate = e.1;
+
+                let mut detail = String::new();
+                let mut speed = String::new();
+                if active {
+                    speed = fmt_rate(rate);
+                    if rate > 1.0 && total > done {
+                        speed = format!("{} · {}", speed, fmt_eta(((total - done) as f64 / rate) as u64));
+                    }
+                    let bytes = j.phone_bytes();
+                    if bytes.len() > 1 {
+                        let mut parts: Vec<String> = Vec::new();
+                        for (i, (name, b)) in bytes.iter().enumerate() {
+                            let pe = ph_rates.entry((j.id, i)).or_insert((*b, 0.0));
+                            let r = b.saturating_sub(pe.0) as f64 / dt;
+                            pe.0 = *b;
+                            pe.1 = if pe.1 == 0.0 { r } else { pe.1 * 0.6 + r * 0.4 };
+                            parts.push(format!("{name} {}", fmt_rate(pe.1)));
+                        }
+                        detail = parts.join(" · ");
+                    } else if let Some((name, _)) = bytes.first() {
+                        detail = format!("با {name}");
+                    }
+                } else {
+                    match st {
+                        dl::QUEUED => detail = "توی صف".to_string(),
+                        dl::PAUSED => {
+                            let resumable = !j.meta.lock().unwrap().done_chunks.is_empty();
+                            detail = if resumable { "متوقف شده؛ ادامه می‌ده از همین جا".to_string() } else { "متوقف شده؛ از اول شروع می‌شه".to_string() };
+                        }
+                        dl::FAILED => detail = j.error.lock().unwrap().clone(),
+                        dl::CANCELLED => detail = "لغو شد".to_string(),
+                        _ => {}
+                    }
+                }
+                let name = {
+                    let n = j.file_name.lock().unwrap().clone();
+                    if n.is_empty() { j.url.clone() } else { n }
+                };
+                let size = if st == dl::DONE {
+                    fmt_bytes(total.max(done))
+                } else if total > 0 {
+                    format!("{} / {}", fmt_bytes(done), fmt_bytes(total))
+                } else {
+                    fmt_bytes(done)
+                };
+                rows.push(DlRow {
+                    id: j.id,
+                    name,
+                    state: dl_ui_state(st),
+                    progress: if st == dl::DONE { 1.0 } else if total > 0 { (done as f64 / total as f64).min(1.0) as f32 } else { 0.0 },
+                    size,
+                    speed,
+                    detail,
+                    category: j.category.load(Ordering::SeqCst) as i32,
+                });
             }
-            let fastest = rates.iter().cloned().fold(0.0f64, f64::max).max(1.0);
-            let finished = st == dl::DONE || st == dl::FAILED || st == dl::CANCELLED;
-            let ui_state = match st {
-                dl::DONE => 2,
-                dl::FAILED => 3,
-                dl::CANCELLED => 4,
-                _ => 1,
-            };
-            let d = DlUi {
-                state: ui_state,
-                file: job.file_name.lock().unwrap().clone(),
-                progress: if total > 0 { (done as f64 / total as f64) as f32 } else { 0.0 },
-                size: if total > 0 { format!("{} / {}", fmt_bytes(done), fmt_bytes(total)) } else { fmt_bytes(done) },
-                speed: if finished { String::new() } else { fmt_rate(smooth) },
-                error: if st == dl::CANCELLED { "دانلود لغو شد".to_string() } else { job.error.lock().unwrap().clone() },
-                phones: job
-                    .phones
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| (p.name.clone(), if finished { fmt_bytes(p.bytes.load(Ordering::SeqCst)) } else { fmt_rate(rates[i]) }, (rates[i] / fastest) as f32))
-                    .collect(),
-            };
-            let w = weak.clone();
-            let _ = w.upgrade_in_event_loop(move |ui| apply_dl(&ui, d));
-            if finished {
-                break;
+            *DL_SNAP.lock().unwrap() = rows;
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phones page: every phone with its speed and usage, and which program uses which phone
+// ---------------------------------------------------------------------------------------------
+
+struct PhoneRow {
+    name: String,
+    serial: String,
+    /// 0 switched off by the user, 1 working, 2 not answering / unplugged
+    state: i32,
+    down: f64,
+    up: f64,
+    used: u64,
+    conns: usize,
+    sites: Vec<(String, u64)>,
+}
+
+static PHONE_SNAP: Mutex<Vec<PhoneRow>> = Mutex::new(Vec::new());
+static APP_SNAP: Mutex<Vec<apps::AppRow>> = Mutex::new(Vec::new());
+
+fn spawn_phones_thread() {
+    std::thread::spawn(|| {
+        let mut prev: Vec<(u64, u64)> = Vec::new();
+        let mut smooth: Vec<(f64, f64)> = Vec::new();
+        let mut t = Instant::now();
+        let mut tracker = apps::Tracker::default();
+        loop {
+            std::thread::sleep(Duration::from_millis(1000));
+            let now = Instant::now();
+            let dt = now.duration_since(t).as_secs_f64().max(0.2);
+            t = now;
+            let mut rows: Vec<PhoneRow> = Vec::new();
+            match current_pool() {
+                Some(p) => {
+                    if prev.len() != p.backends.len() {
+                        prev = vec![(0, 0); p.backends.len()];
+                        smooth = vec![(0.0, 0.0); p.backends.len()];
+                    }
+                    for (i, b) in p.backends.iter().enumerate() {
+                        let up = b.up.load(Ordering::Relaxed);
+                        let down = b.down.load(Ordering::Relaxed);
+                        let du = up.saturating_sub(prev[i].0) as f64 / dt;
+                        let dd = down.saturating_sub(prev[i].1) as f64 / dt;
+                        prev[i] = (up, down);
+                        let sm = &mut smooth[i];
+                        sm.0 = if sm.0 == 0.0 { du } else { sm.0 * 0.6 + du * 0.4 };
+                        sm.1 = if sm.1 == 0.0 { dd } else { sm.1 * 0.6 + dd * 0.4 };
+                        let alive = b.alive.load(Ordering::SeqCst);
+                        let on = b.enabled.load(Ordering::SeqCst);
+                        rows.push(PhoneRow {
+                            name: b.name.clone(),
+                            serial: b.serial.clone(),
+                            state: if !alive { 2 } else if !on { 0 } else { 1 },
+                            down: if alive && on { sm.1 } else { 0.0 },
+                            up: if alive && on { sm.0 } else { 0.0 },
+                            used: up + down,
+                            conns: b.active.load(Ordering::SeqCst),
+                            sites: b.top_hosts(3),
+                        });
+                    }
+                }
+                None => {
+                    prev.clear();
+                    smooth.clear();
+                    if let Some((name, up, down, used)) = SINGLE.lock().unwrap().clone() {
+                        rows.push(PhoneRow { name, serial: String::new(), state: 1, down, up, used, conns: 0, sites: Vec::new() });
+                    }
+                }
+            }
+            *PHONE_SNAP.lock().unwrap() = rows;
+
+            let api = API.lock().unwrap().clone();
+            match api {
+                Some(api) => {
+                    if let Some(c) = api.connections() {
+                        *APP_SNAP.lock().unwrap() = tracker.update(&c);
+                    }
+                }
+                None => {
+                    tracker = apps::Tracker::default();
+                    APP_SNAP.lock().unwrap().clear();
+                }
             }
         }
     });
+}
+
+/// Switch a phone off (it stays plugged in, but nothing goes through it) or back on.
+fn toggle_phone(idx: usize) -> Result<(), String> {
+    let Some(p) = current_pool() else { return Ok(()) };
+    let Some(b) = p.backends.get(idx) else { return Ok(()) };
+    if b.enabled.load(Ordering::SeqCst) {
+        if p.backends.iter().filter(|x| x.usable()).count() <= 1 && b.usable() {
+            return Err("حداقل یه گوشی باید روشن بمونه".to_string());
+        }
+        b.enabled.store(false, Ordering::SeqCst);
+        // what was going through it reconnects through the other phones
+        b.cut_all();
+    } else {
+        b.enabled.store(true, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// Move a program to phone number `target` (-1 = spread over all phones again).
+fn move_app(sh: &Shared, path: &str, target: i32) {
+    let Some(pool) = current_pool() else { return };
+    if pool.backends.len() < 2 {
+        return;
+    }
+    let serial = if target >= 0 { pool.backends.get(target as usize).map(|b| b.serial.clone()) } else { None };
+    if target >= 0 && serial.is_none() {
+        return;
+    }
+    let snap = update_settings(sh, |s| {
+        s.app_pins.retain(|(p, _)| !apps::same_path(p, path));
+        if let Some(sr) = serial.clone() {
+            s.app_pins.push((path.to_string(), sr));
+        }
+    });
+    if let Some(dir) = settings::data_dir() {
+        singbox::write_pins(&dir.join("pins"), &pins_for(&snap, &pool), pool.backends.len().min(8));
+    }
+    // connections that are already open keep their old phone: close them, the program opens new
+    // ones, and those follow the new rule
+    let api = API.lock().unwrap().clone();
+    if let Some(api) = api {
+        let path = path.to_string();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(800)); // sing-box reloads the pin files
+            if let Some(list) = api.connections() {
+                for c in list {
+                    if apps::same_path(&c.process, &path) {
+                        api.close(&c.id);
+                    }
+                }
+            }
+        });
+    }
 }
 
 fn fmt_rate(bytes_per_sec: f64) -> String {
@@ -1652,6 +1896,11 @@ fn sync_settings_ui(ui: &MainWindow, s: &Settings) {
     ui.set_kill_switch(s.kill_switch);
     ui.set_udp_on(s.udp);
     ui.set_pool_sticky(s.pool_sticky);
+    ui.set_dl_mode(s.dl_mode as i32);
+    ui.set_dl_sort(s.dl_sort);
+    ui.set_dl_dir_text(
+        if s.dl_dir.trim().is_empty() { "پوشه‌ی Downloads (پیش‌فرض)".to_string() } else { s.dl_dir.clone() }.into(),
+    );
     ui.set_split_on(s.split_mode == 1 || s.split_mode == 2);
     ui.set_split_mode(s.split_pref as i32);
     ui.set_split_desc(settings::split_mode_desc(if s.split_mode == 0 { 0 } else { s.split_pref }).into());
@@ -1853,6 +2102,124 @@ fn initial_dark() -> bool {
 }
 
 /// Windows file picker (through PowerShell, so no extra dependency). Returns the chosen .exe paths.
+/// Let the user choose a folder (the usual Windows folder dialog).
+fn pick_folder() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+            Add-Type -AssemblyName System.Windows.Forms; \
+            $o = New-Object System.Windows.Forms.Form; $o.TopMost = $true; \
+            $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+            if ($d.ShowDialog($o) -eq [System.Windows.Forms.DialogResult]::OK) { $d.SelectedPath }";
+        let mut c = Command::new("powershell");
+        hide(&mut c);
+        c.args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", script]).stdin(Stdio::null());
+        let out = c.output().ok()?;
+        let p = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string();
+        return if p.is_empty() { None } else { Some(p) };
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// Show `items` in a model that is already on screen: when the rows are the same ones only the
+/// changed values are written (so nothing blinks and no row animation restarts).
+fn sync_rows<T: Clone + PartialEq + 'static>(m: &VecModel<T>, items: Vec<T>, same: impl Fn(&T, &T) -> bool) {
+    let n = m.row_count();
+    let same_shape = n == items.len() && (0..n).all(|i| m.row_data(i).map(|o| same(&o, &items[i])).unwrap_or(false));
+    if same_shape {
+        for (i, it) in items.into_iter().enumerate() {
+            if m.row_data(i).as_ref() != Some(&it) {
+                m.set_row_data(i, it);
+            }
+        }
+    } else {
+        m.set_vec(items);
+    }
+}
+
+fn check_items() -> Vec<CheckItem> {
+    CHECKS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(url, c)| CheckItem {
+            name: if c.name.is_empty() { url.clone() } else { c.name.clone() }.into(),
+            size: if c.total > 0 { fmt_bytes(c.total) } else { "نامعلوم".to_string() }.into(),
+            message: c.message.clone().into(),
+            ok: c.ok,
+            warn: c.warn,
+            category: c.category as i32,
+        })
+        .collect()
+}
+
+/// Links that were checked and wait for the user's OK: (link, result).
+static CHECKS: Mutex<Vec<(String, dl::Check)>> = Mutex::new(Vec::new());
+
+/// Phones page and download list, from what the worker threads last measured.
+fn sync_lists(ui: &MainWindow, dm: &VecModel<DlItem>, pm: &VecModel<PhoneItem>, am: &VecModel<AppUse>) {
+    let dl_rows: Vec<DlItem> = DL_SNAP
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| DlItem {
+            id: r.id as i32,
+            name: r.name.clone().into(),
+            state: r.state,
+            progress: r.progress,
+            size: r.size.clone().into(),
+            speed: r.speed.clone().into(),
+            detail: r.detail.clone().into(),
+            category: r.category,
+        })
+        .collect();
+    sync_rows(dm, dl_rows, |a, b| a.id == b.id);
+
+    let (names, items): (Vec<String>, Vec<PhoneItem>) = {
+        let rows = PHONE_SNAP.lock().unwrap();
+        let names = rows.iter().map(|p| p.name.clone()).collect();
+        let items = rows
+            .iter()
+            .map(|p| PhoneItem {
+                name: p.name.clone().into(),
+                tail: p.serial.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>().into(),
+                state: p.state,
+                down: fmt_rate(p.down).into(),
+                up: fmt_rate(p.up).into(),
+                used: fmt_bytes(p.used).into(),
+                conns: p.conns.to_string().into(),
+                sites: p.sites.iter().map(|(h, b)| format!("{h} ({})", fmt_bytes(*b))).collect::<Vec<_>>().join("، ").into(),
+            })
+            .collect();
+        (names, items)
+    };
+    sync_rows(pm, items, |a, b| a.tail == b.tail && a.name == b.name);
+    ui.set_phones_multi(names.len() > 1);
+
+    let app_items: Vec<AppUse> = APP_SNAP
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            let (target, text) = match a.target {
+                apps::Target::Phone(i) => (i as i32, names.get(i).cloned().unwrap_or_else(|| format!("گوشی {}", i + 1))),
+                _ => (-1, "خودکار".to_string()),
+            };
+            AppUse {
+                name: a.name.clone().into(),
+                path: a.path.clone().into(),
+                target,
+                target_text: text.into(),
+                rate: fmt_rate(a.rate).into(),
+                total: fmt_bytes(a.total).into(),
+                conns: a.conns.to_string().into(),
+            }
+        })
+        .collect();
+    sync_rows(am, app_items, |a, b| a.path == b.path);
+}
+
 fn pick_programs() -> Vec<String> {
     #[cfg(windows)]
     {
@@ -2228,6 +2595,7 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
         loop {
             std::thread::sleep(Duration::from_secs(1));
             if !tunnel_alive(&sh.st) {
+                *SINGLE.lock().unwrap() = None;
                 usage::save();
                 acc = StatsAcc::default();
                 last_tick = None;
@@ -2266,6 +2634,18 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
                 _ => (p.up, p.down, 0.0, 0.0),
             };
             last = Some((now, p.up, p.down));
+            if current_pool().is_none() {
+                let sel = SELECTED.lock().unwrap().clone();
+                let name = sh
+                    .devs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|d| Some(&d.serial) == sel.as_ref())
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "گوشی".to_string());
+                *SINGLE.lock().unwrap() = Some((name, up_rate, down_rate, p.up + p.down));
+            }
 
             let snap = {
                 let mut g = sh.st.settings.lock().unwrap();
@@ -2388,6 +2768,26 @@ fn main() {
     ui.set_kill_active(killed_at_start);
     ui.set_pick_items(ModelRc::new(VecModel::from(Vec::<PickItem>::new())));
     sync_settings_ui(&ui, &cfg);
+    dl::set_config(&cfg.dl_dir, cfg.dl_sort);
+    dl::load_history();
+    let dl_model = Rc::new(VecModel::<DlItem>::default());
+    let phone_model = Rc::new(VecModel::<PhoneItem>::default());
+    let app_model = Rc::new(VecModel::<AppUse>::default());
+    ui.set_dl_items(ModelRc::from(dl_model.clone()));
+    ui.set_phone_items(ModelRc::from(phone_model.clone()));
+    ui.set_app_items(ModelRc::from(app_model.clone()));
+    ui.set_check_items(ModelRc::new(VecModel::from(Vec::<CheckItem>::new())));
+    // the lists on the phones page and the download page follow what the worker threads measure
+    let lists_timer = slint::Timer::default();
+    {
+        let weak = ui.as_weak();
+        let (dm, pm, am) = (dl_model.clone(), phone_model.clone(), app_model.clone());
+        lists_timer.start(slint::TimerMode::Repeated, Duration::from_millis(800), move || {
+            if let Some(ui) = weak.upgrade() {
+                sync_lists(&ui, &dm, &pm, &am);
+            }
+        });
+    }
     ui.on_theme_toggled({
         let weak = ui.as_weak();
         move || {
@@ -2759,58 +3159,158 @@ fn main() {
             sync_settings_ui(&weak.unwrap(), &snap);
         }
     });
-    ui.on_dl_start({
+    // ---- download list
+    ui.on_dl_check({
         let weak = ui.as_weak();
-        move |url| {
+        move |text| {
             let ui = weak.unwrap();
-            if let Some(j) = DL_JOB.lock().unwrap().as_ref() {
-                let st = j.state.load(Ordering::SeqCst);
-                if st == dl::STARTING || st == dl::RUNNING {
-                    return;
-                }
-            }
             if !ui.get_connected() {
+                ui.set_dl_note("اول از صفحه‌ی خانه وصل شو، بعد لینک‌ها رو بذار".into());
                 return;
             }
-            // every phone of the connection (or the one phone)
-            let phones: Vec<(String, u16)> = match current_pool() {
-                Some(p) => p
-                    .backends
-                    .iter()
-                    .filter(|b| b.alive.load(Ordering::SeqCst))
-                    .map(|b| (b.name.clone(), b.socks))
-                    .collect(),
-                None => vec![("گوشی".to_string(), PORT)],
-            };
-            let job = dl::start(url.to_string(), phones);
-            *DL_JOB.lock().unwrap() = Some(job.clone());
-            apply_dl(
-                &ui,
-                DlUi {
-                    state: 1,
-                    file: String::new(),
-                    progress: 0.0,
-                    size: String::new(),
-                    speed: String::new(),
-                    error: String::new(),
-                    phones: job.phones.iter().map(|p| (p.name.clone(), String::new(), 0.0)).collect(),
-                },
-            );
-            watch_dl(weak.clone(), job);
+            if ui.get_check_busy() {
+                return;
+            }
+            let mut links: Vec<String> = Vec::new();
+            for l in text.split_whitespace() {
+                if !links.iter().any(|x| x == l) {
+                    links.push(l.to_string());
+                }
+            }
+            links.truncate(60);
+            if links.is_empty() {
+                ui.set_dl_note("یه لینک یا چند تا لینک (هر کدوم تو یه خط) بذار".into());
+                return;
+            }
+            ui.set_dl_note("".into());
+            CHECKS.lock().unwrap().clear();
+            ui.set_check_items(ModelRc::new(VecModel::from(Vec::<CheckItem>::new())));
+            ui.set_check_open(true);
+            ui.set_check_busy(true);
+            let ports: Vec<u16> = dl_phones().iter().map(|p| p.1).collect();
+            let weak2 = weak.clone();
+            std::thread::spawn(move || {
+                // up to six links are checked at the same time
+                let per = (links.len() + 5) / 6;
+                let results: Mutex<Vec<(usize, String, dl::Check)>> = Mutex::new(Vec::new());
+                std::thread::scope(|sc| {
+                    for (ci, part) in links.chunks(per.max(1)).enumerate() {
+                        let (results, ports) = (&results, &ports);
+                        sc.spawn(move || {
+                            for (k, url) in part.iter().enumerate() {
+                                let c = dl::check(url, ports);
+                                results.lock().unwrap().push((ci * per.max(1) + k, url.clone(), c));
+                            }
+                        });
+                    }
+                });
+                let mut all = results.into_inner().unwrap_or_default();
+                all.sort_by_key(|(i, _, _)| *i);
+                *CHECKS.lock().unwrap() = all.into_iter().map(|(_, u, c)| (u, c)).collect();
+                let _ = weak2.upgrade_in_event_loop(move |ui| {
+                    ui.set_check_items(ModelRc::new(VecModel::from(check_items())));
+                    ui.set_check_busy(false);
+                });
+            });
         }
     });
-    ui.on_dl_cancel(|| {
-        if let Some(j) = DL_JOB.lock().unwrap().as_ref() {
-            j.cancel();
+    ui.on_dl_add_checked({
+        let weak = ui.as_weak();
+        move || {
+            let ui = weak.unwrap();
+            let list: Vec<(String, dl::Check)> = CHECKS.lock().unwrap().drain(..).collect();
+            for (url, c) in list {
+                if c.ok {
+                    dl::add(&url, &c);
+                }
+            }
+            ui.set_check_open(false);
+            ui.set_dl_links("".into());
+            ui.set_check_items(ModelRc::new(VecModel::from(Vec::<CheckItem>::new())));
         }
     });
-    ui.on_dl_open_folder(|| {
-        let path = DL_JOB.lock().unwrap().as_ref().map(|j| j.path.lock().unwrap().clone());
-        if let Some(p) = path {
-            let mut c = Command::new("explorer");
-            c.arg(format!("/select,{}", p.display()));
-            let _ = c.spawn();
+    ui.on_dl_check_close({
+        let weak = ui.as_weak();
+        move || {
+            CHECKS.lock().unwrap().clear();
+            let ui = weak.unwrap();
+            ui.set_check_open(false);
+            ui.set_check_items(ModelRc::new(VecModel::from(Vec::<CheckItem>::new())));
         }
+    });
+    ui.on_dl_pause(|id| dl::pause(id as u64));
+    ui.on_dl_resume(|id| dl::resume(id as u64));
+    ui.on_dl_retry(|id| dl::retry(id as u64));
+    ui.on_dl_remove(|id, delete_file| dl::remove(id as u64, delete_file));
+    ui.on_dl_clear_finished(|| dl::clear_finished());
+    ui.on_dl_open_folder(|id| {
+        let path = dl::jobs().into_iter().find(|j| j.id == id as u64).map(|j| j.path.lock().unwrap().clone());
+        let mut c = Command::new("explorer");
+        match path {
+            Some(p) if p.exists() => {
+                c.arg(format!("/select,{}", p.display()));
+            }
+            _ => {
+                c.arg(dl::downloads_dir());
+            }
+        }
+        let _ = c.spawn();
+    });
+    ui.on_dl_mode_selected({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |m| {
+            let snap = update_settings(&sh, |s| s.dl_mode = if m == 1 { 1 } else { 0 });
+            sync_settings_ui(&weak.unwrap(), &snap);
+        }
+    });
+    ui.on_dl_sort_toggled({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |v| {
+            let snap = update_settings(&sh, |s| s.dl_sort = v);
+            dl::set_config(&snap.dl_dir, snap.dl_sort);
+            sync_settings_ui(&weak.unwrap(), &snap);
+        }
+    });
+    ui.on_dl_pick_dir({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            let weak = weak.clone();
+            let sh = sh.clone();
+            std::thread::spawn(move || {
+                let Some(dir) = pick_folder() else { return };
+                let snap = update_settings(&sh, |s| s.dl_dir = dir.clone());
+                dl::set_config(&snap.dl_dir, snap.dl_sort);
+                let _ = weak.upgrade_in_event_loop(move |ui| sync_settings_ui(&ui, &snap));
+            });
+        }
+    });
+    ui.on_dl_reset_dir({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move || {
+            let snap = update_settings(&sh, |s| s.dl_dir = String::new());
+            dl::set_config(&snap.dl_dir, snap.dl_sort);
+            sync_settings_ui(&weak.unwrap(), &snap);
+        }
+    });
+
+    // ---- phones page
+    ui.on_phone_toggle({
+        let weak = ui.as_weak();
+        move |i| {
+            let ui = weak.unwrap();
+            match toggle_phone(i.max(0) as usize) {
+                Ok(()) => ui.set_phones_note("".into()),
+                Err(e) => ui.set_phones_note(e.into()),
+            }
+        }
+    });
+    ui.on_app_move({
+        let sh = sh.clone();
+        move |path, target| move_app(&sh, path.as_str(), target)
     });
     ui.on_open_link(|url| {
         // only the project's own pages can be opened from here
@@ -3134,6 +3634,8 @@ fn main() {
             std::thread::sleep(Duration::from_millis(2500));
         });
         spawn_stats_thread(ui.as_weak(), sh.clone());
+        spawn_phones_thread();
+        spawn_dl_thread(sh.clone());
     }
     check_update(ui.as_weak(), sh.clone());
 
