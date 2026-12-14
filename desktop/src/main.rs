@@ -1738,6 +1738,7 @@ fn sync_settings_ui(ui: &MainWindow, s: &Settings) {
     ui.set_kill_switch(s.kill_switch);
     ui.set_udp_on(s.udp);
     ui.set_pool_sticky(s.pool_sticky);
+    ui.set_app_monitor(s.app_monitor);
     ui.set_split_on(s.split_mode == 1 || s.split_mode == 2);
     ui.set_split_mode(s.split_pref as i32);
     ui.set_split_desc(settings::split_mode_desc(if s.split_mode == 0 { 0 } else { s.split_pref }).into());
@@ -2301,6 +2302,149 @@ fn refresh_ip(weak: Weak<MainWindow>) {
 }
 
 /// Once a second while connected: phone counters -> speeds, data cap, IP refresh.
+
+// ---------------------------------------------------------------------------------------------
+// Phones page
+// ---------------------------------------------------------------------------------------------
+
+/// Only one "bring this phone back" at a time (it can take a few seconds).
+static PHONE_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Update a list model in place: rows that did not change are left alone, so hover and
+/// animations on them are not reset every second.
+fn sync_model<T: Clone + PartialEq + 'static>(model: ModelRc<T>, items: Vec<T>) {
+    let Some(vm) = model.as_any().downcast_ref::<VecModel<T>>() else { return };
+    if vm.row_count() == items.len() {
+        for (i, it) in items.into_iter().enumerate() {
+            if vm.row_data(i).as_ref() != Some(&it) {
+                vm.set_row_data(i, it);
+            }
+        }
+    } else {
+        vm.set_vec(items);
+    }
+}
+
+fn phone_item(r: &phones::PhoneRow, usable: usize, pooled: bool, idle: bool) -> PhoneItem {
+    let mut it = PhoneItem {
+        serial: r.serial.clone().into(),
+        name: r.name.clone().into(),
+        state: r.state as i32,
+        state_text: phones::state_text(r.state).into(),
+        used: fmt_bytes(r.used).into(),
+        down: fmt_rate(r.down_rate).into(),
+        up: fmt_rate(r.up_rate).into(),
+        conns: r.conns.to_string().into(),
+        can_off: false,
+        can_on: false,
+        action_text: "".into(),
+    };
+    if idle {
+        // not connected: the phone is on or off for the next connection
+        if r.state == 4 {
+            it.state_text = "برای اتصال بعدی استفاده می‌شه".into();
+            it.can_off = usable > 1;
+            it.action_text = "غیرفعال".into();
+        } else {
+            it.state_text = "برای اتصال بعدی استفاده نمی‌شه".into();
+            it.can_on = true;
+            it.action_text = "فعال".into();
+        }
+        return it;
+    }
+    match r.state {
+        0 if pooled && usable > 1 => {
+            it.can_off = true;
+            it.action_text = "قطع".into();
+        }
+        1 => {
+            it.can_on = true;
+            it.action_text = "وصل کن".into();
+        }
+        3 if pooled => {
+            it.can_on = true;
+            it.action_text = "اضافه کن".into();
+        }
+        3 => it.state_text = "تو اتصال بعدی اضافه می‌شه".into(),
+        _ => {}
+    }
+    it
+}
+
+fn phone_app_item(a: &phones::AppRow, pooled: bool) -> PhoneApp {
+    let letter: String = a.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    PhoneApp {
+        key: a.key.clone().into(),
+        name: a.name.clone().into(),
+        letter: letter.into(),
+        usage: fmt_bytes(a.up + a.down).into(),
+        rate: if a.rate >= 1024.0 { fmt_rate(a.rate) } else { String::new() }.into(),
+        on_text: if a.phones.is_empty() { "الان اتصال بازی نداره".to_string() } else { a.phones.join("، ") }.into(),
+        pinned: a.pinned.clone().unwrap_or_default().into(),
+        can_move: pooled && a.name != pool::UNKNOWN,
+    }
+}
+
+/// Once a second: read every phone and every program, and put them on the Phones page.
+fn spawn_phones_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
+    std::thread::spawn(move || {
+        let mut mon = phones::Monitor::default();
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let devs = sh.devs.lock().unwrap().clone();
+            let connected = tunnel_alive(&sh.st);
+            let (items, apps, note) = if connected {
+                let pool = current_pool();
+                let plugged: Vec<(String, String)> = devs.iter().map(|d| (d.serial.clone(), d.name.clone())).collect();
+                let single: Option<(String, String)> = if pool.is_none() {
+                    let sel = SELECTED.lock().unwrap().clone().unwrap_or_default();
+                    let name = devs.iter().find(|d| d.serial == sel).map(|d| d.name.clone()).unwrap_or_else(|| "گوشی".into());
+                    Some((sel, name))
+                } else {
+                    None
+                };
+                if let Some(p) = &pool {
+                    phones::resolve_flows(p);
+                }
+                let snap = mon.sample(
+                    pool.as_deref(),
+                    single.as_ref().map(|(s, n)| (s.as_str(), n.as_str(), PORT)),
+                    &plugged,
+                    &|port| fetch_stats_port(port).map(|s| phones::Counters { up: s.up, down: s.down, active: s.active }),
+                );
+                let pooled = pool.is_some();
+                let usable = snap.rows.iter().filter(|r| r.state == 0).count();
+                let items: Vec<PhoneItem> = snap.rows.iter().map(|r| phone_item(r, usable, pooled, false)).collect();
+                let apps: Vec<PhoneApp> = snap.apps.iter().map(|a| phone_app_item(a, pooled)).collect();
+                let note = if pooled { String::new() } else { "این اتصال با یه گوشی و بدون گزارش برنامه‌ها بالا اومده. با چند گوشی یا با روشن‌کردن «دیدن مصرف هر برنامه» از اتصال بعدی همه‌چیز فعاله".to_string() };
+                (items, apps, note)
+            } else {
+                mon.reset();
+                let chosen: Vec<String> = chosen_set(&devs).into_iter().map(|d| d.serial).collect();
+                let rows: Vec<phones::PhoneRow> = devs
+                    .iter()
+                    .map(|d| phones::PhoneRow {
+                        serial: d.serial.clone(),
+                        name: d.name.clone(),
+                        state: if chosen.contains(&d.serial) { 4 } else { 5 },
+                        ..Default::default()
+                    })
+                    .collect();
+                let usable = rows.iter().filter(|r| r.state == 4).count();
+                let items: Vec<PhoneItem> = rows.iter().map(|r| phone_item(r, usable, false, true)).collect();
+                (items, Vec::new(), String::new())
+            };
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                sync_model(ui.get_phones(), items);
+                sync_model(ui.get_phone_apps(), apps);
+                if !PHONE_BUSY.load(Ordering::SeqCst) {
+                    ui.set_phones_note(note.into());
+                }
+            });
+        }
+    });
+}
+
 fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
     std::thread::spawn(move || {
         let mut last: Option<(Instant, u64, u64)> = None;
@@ -2837,6 +2981,72 @@ fn main() {
     });
 
     // ---- back from diagnostics / settings
+    ui.set_phones(ModelRc::new(VecModel::from(Vec::<PhoneItem>::new())));
+    ui.set_phone_apps(ModelRc::new(VecModel::from(Vec::<PhoneApp>::new())));
+    ui.on_open_phones(|| {});
+    ui.on_phone_off({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |serial| {
+            let serial = serial.to_string();
+            let ui = weak.unwrap();
+            if ui.get_connected() {
+                std::thread::spawn(move || phone_disable(&serial));
+                return;
+            }
+            // not connected: this phone is left out of the next connection (one always stays in)
+            let devs = sh.devs.lock().unwrap().clone();
+            let mut ex = EXCLUDED.lock().unwrap();
+            let others = devs.iter().filter(|x| x.serial != serial && !ex.contains(&x.serial)).count();
+            if others > 0 && !ex.contains(&serial) {
+                ex.push(serial);
+            }
+        }
+    });
+    ui.on_phone_on({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |serial| {
+            let serial = serial.to_string();
+            let ui = weak.unwrap();
+            if !ui.get_connected() {
+                EXCLUDED.lock().unwrap().retain(|s| s != &serial);
+                return;
+            }
+            if PHONE_BUSY.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            ui.set_phones_note("دارم گوشی رو آماده می‌کنم، چند ثانیه صبر کن…".into());
+            let weak = weak.clone();
+            let udp = sh.st.settings.lock().unwrap().udp;
+            std::thread::spawn(move || {
+                let res = phone_enable(&serial, udp);
+                PHONE_BUSY.store(false, Ordering::SeqCst);
+                let _ = weak.upgrade_in_event_loop(move |ui| match res {
+                    Ok(()) => ui.set_phones_note("".into()),
+                    Err(e) => ui.set_phones_note(e.into()),
+                });
+            });
+        }
+    });
+    ui.on_app_move(|key, serial| {
+        if let Some(p) = current_pool() {
+            p.move_app(&key, &serial);
+        }
+    });
+    ui.on_app_auto(|key| {
+        if let Some(p) = current_pool() {
+            p.unpin_app(&key);
+        }
+    });
+    ui.on_app_monitor_toggled({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |v| {
+            let snap = update_settings(&sh, |s| s.app_monitor = v);
+            sync_settings_ui(&weak.unwrap(), &snap);
+        }
+    });
     ui.on_sticky_toggled({
         let weak = ui.as_weak();
         let sh = sh.clone();
@@ -3215,6 +3425,7 @@ fn main() {
             std::thread::sleep(Duration::from_millis(2500));
         });
         spawn_stats_thread(ui.as_weak(), sh.clone());
+        spawn_phones_thread(ui.as_weak(), sh.clone());
     }
     check_update(ui.as_weak(), sh.clone());
 
