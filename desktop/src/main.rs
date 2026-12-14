@@ -7,6 +7,7 @@ mod relay;
 mod settings;
 mod singbox;
 mod dl;
+mod phones;
 mod pool;
 mod procmap;
 mod tray;
@@ -136,6 +137,8 @@ struct ConnectInfo {
 struct PhoneStats {
     up: u64,
     down: u64,
+    /// connections the phone has open right now
+    active: u32,
 }
 
 /// Adds up the byte counters of every phone of the connection into one steadily growing total
@@ -164,7 +167,7 @@ impl StatsAcc {
             }
         }
         if any {
-            Some(PhoneStats { up: self.up, down: self.down })
+            Some(PhoneStats { up: self.up, down: self.down, active: 0 })
         } else {
             None
         }
@@ -353,6 +356,9 @@ fn socks_probe() -> bool {
         Some(p) => {
             // every phone is checked: one that answers again is let back in, one that does not is skipped
             for b in p.list().iter() {
+                if !b.enabled.load(Ordering::SeqCst) {
+                    continue; // switched off by the user: leave it alone
+                }
                 let mut ok = socks_probe_port(b.socks);
                 if !ok {
                     // a phone that was unplugged and plugged back lost its adb forwards: put them back
@@ -411,7 +417,8 @@ fn fetch_stats_port(port: u16) -> Option<PhoneStats> {
     }
     let up = u64::from_be_bytes(r[10..18].try_into().ok()?);
     let down = u64::from_be_bytes(r[18..26].try_into().ok()?);
-    Some(PhoneStats { up, down })
+    let active = u32::from_be_bytes(r[26..30].try_into().ok()?);
+    Some(PhoneStats { up, down, active })
 }
 
 /// Plain-HTTP GET *through the phone's proxy* (not through the TUN). Returns the body.
@@ -849,58 +856,52 @@ fn connect(st: &AppState) -> Result<ConnectInfo, String> {
 
 /// Connect through several phones at once. Each phone gets its own local ports; one relay in
 /// front of them hands every new connection to the phone with the fewest open connections.
+/// Get one phone ready: adb forwards, start its app, wait until its proxy answers.
+/// Returns (the phone, its UDP gateway works, its app is too old for live stats).
+fn prepare_phone(d: &Dev, i: usize, udp: bool) -> Option<(pool::Backend, bool, bool)> {
+    let installed = adb_on(&d.serial, &["shell", "pm", "path", PKG]).map(|o| o.contains("package:")).unwrap_or(false);
+    if !installed {
+        return None;
+    }
+    let sp = POOL_SOCKS_BASE + i as u16;
+    let gp = POOL_GW_BASE + i as u16;
+    adb_on(&d.serial, &["forward", &format!("tcp:{sp}"), &format!("tcp:{PORT}")]).ok()?;
+    if udp {
+        let _ = adb_on(&d.serial, &["forward", &format!("tcp:{gp}"), &format!("tcp:{UDP_PORT}")]);
+    }
+    let _ = adb_on(&d.serial, &["shell", "am", "start", "-n", &format!("{PKG}/.MainActivity"), "--ez", "autostart", "true"]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut up = false;
+    while Instant::now() < deadline {
+        if socks_probe_port(sp) {
+            up = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if !up {
+        return None;
+    }
+    let mut udp_ok = false;
+    if udp {
+        for _ in 0..6 {
+            if udpgw_probe_port(gp) {
+                udp_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+    let outdated = fetch_stats_port(sp).is_none();
+    Some((pool::Backend::new(&d.serial, &d.name, sp, gp, udp_ok), udp_ok, outdated))
+}
+
 fn connect_pool(st: &AppState, cfg: &Settings, set: Vec<Dev>) -> Result<ConnectInfo, String> {
     let set: Vec<Dev> = set.into_iter().take(8).collect();
     // prepare every phone at the same time (forward, start the app, wait for its proxy)
+    let udp = cfg.udp;
     let results: Vec<Option<(pool::Backend, bool, bool)>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = set
-            .iter()
-            .enumerate()
-            .map(|(i, d)| {
-                sc.spawn(move || {
-                    let installed = adb_on(&d.serial, &["shell", "pm", "path", PKG])
-                        .map(|o| o.contains("package:"))
-                        .unwrap_or(false);
-                    if !installed {
-                        return None;
-                    }
-                    let sp = POOL_SOCKS_BASE + i as u16;
-                    let gp = POOL_GW_BASE + i as u16;
-                    adb_on(&d.serial, &["forward", &format!("tcp:{sp}"), &format!("tcp:{PORT}")]).ok()?;
-                    if cfg.udp {
-                        let _ = adb_on(&d.serial, &["forward", &format!("tcp:{gp}"), &format!("tcp:{UDP_PORT}")]);
-                    }
-                    let _ = adb_on(&d.serial, &[
-                        "shell", "am", "start", "-n", &format!("{PKG}/.MainActivity"),
-                        "--ez", "autostart", "true",
-                    ]);
-                    let deadline = Instant::now() + Duration::from_secs(15);
-                    let mut up = false;
-                    while Instant::now() < deadline {
-                        if socks_probe_port(sp) {
-                            up = true;
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
-                    if !up {
-                        return None;
-                    }
-                    let mut udp_ok = false;
-                    if cfg.udp {
-                        for _ in 0..6 {
-                            if udpgw_probe_port(gp) {
-                                udp_ok = true;
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(300));
-                        }
-                    }
-                    let outdated = fetch_stats_port(sp).is_none();
-                    Some((pool::Backend::new(&d.serial, &d.name, sp, gp, udp_ok), udp_ok, outdated))
-                })
-            })
-            .collect();
+        let hs: Vec<_> = set.iter().enumerate().map(|(i, d)| sc.spawn(move || prepare_phone(d, i, udp))).collect();
         hs.into_iter().map(|h| h.join().ok().flatten()).collect()
     });
 
@@ -949,6 +950,53 @@ fn connect_pool(st: &AppState, cfg: &Settings, set: Vec<Dev>) -> Result<ConnectI
     })
 }
 
+/// Switch a phone of the running connection off: no new connections, the open ones are cut (the
+/// programs reconnect through the other phones), its app stops and its adb forwards go away.
+fn phone_disable(serial: &str) {
+    let Some(p) = current_pool() else { return };
+    let Some(b) = p.get(serial) else { return };
+    b.enabled.store(false, Ordering::SeqCst);
+    p.drop_pins_to(serial);
+    p.kill_flows_of(serial);
+    let _ = adb_on(serial, &["shell", "am", "broadcast", "-n", &format!("{PKG}/.StopReceiver"), "-a", &format!("{PKG}.STOP")]);
+    for port in [b.socks, b.gw] {
+        let _ = adb_on(serial, &["forward", "--remove", &format!("tcp:{port}")]);
+    }
+}
+
+/// Bring a switched-off phone back, or add a phone that was plugged in after the connection began.
+fn phone_enable(serial: &str, udp: bool) -> Result<(), String> {
+    let Some(p) = current_pool() else {
+        return Err("این اتصال با یه گوشی بالا اومده؛ گوشی جدید رو قبل از وصل شدن انتخاب کن".into());
+    };
+    let scan = scan_devices();
+    let Some(d) = scan.ready.iter().find(|d| d.serial == serial).cloned() else {
+        return Err("این گوشی به کامپیوتر وصل نیست".into());
+    };
+    match p.get(serial) {
+        Some(b) => {
+            let idx = p.index_of(&b).unwrap_or(0);
+            let Some((nb, udp_ok, _)) = prepare_phone(&d, idx, udp) else {
+                return Err("گوشی آماده نشد؛ اپ ShareNet نصب و USB debugging روشن باشه".into());
+            };
+            b.udp.store(nb.udp.load(Ordering::SeqCst) && udp_ok, Ordering::SeqCst);
+            b.alive.store(true, Ordering::SeqCst);
+            b.enabled.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        None => {
+            if p.len() >= 8 {
+                return Err("حداکثر ۸ تا گوشی با هم کار می‌کنن".into());
+            }
+            let Some((nb, _, _)) = prepare_phone(&d, p.len(), udp) else {
+                return Err("گوشی آماده نشد؛ اپ ShareNet نصب و USB debugging روشن باشه".into());
+            };
+            p.add(nb);
+            Ok(())
+        }
+    }
+}
+
 fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
     kill_tunnel(st);
     st.expected.store(false, Ordering::SeqCst);
@@ -977,8 +1025,10 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
     {
         let (_, _, ready) = device_status(false);
         let set = chosen_set(&ready);
-        if set.len() >= 2 {
-            return connect_pool(st, &cfg, set);
+        if set.len() >= 2 || (cfg.app_monitor && !set.is_empty()) {
+            if !cfg.app_monitor || set.len() >= 2 || find_tool("sing-box.exe").is_ok() {
+                return connect_pool(st, &cfg, set);
+            }
         }
     }
 
