@@ -8,6 +8,7 @@ mod settings;
 mod singbox;
 mod dl;
 mod pool;
+mod procmap;
 mod tray;
 mod usage;
 mod winfw;
@@ -50,13 +51,10 @@ fn current_pool() -> Option<Arc<pool::Pool>> {
 /// The local SOCKS port to use for the PC's own lookups: a working phone of the pool, or the usual one.
 fn primary_port() -> u16 {
     match current_pool() {
-        Some(p) => p
-            .backends
-            .iter()
-            .find(|b| b.alive.load(Ordering::SeqCst))
-            .or_else(|| p.backends.first())
-            .map(|b| b.socks)
-            .unwrap_or(PORT),
+        Some(p) => {
+            let l = p.list();
+            l.iter().find(|b| b.usable()).or_else(|| l.first()).map(|b| b.socks).unwrap_or(PORT)
+        }
         None => PORT,
     }
 }
@@ -152,7 +150,7 @@ struct StatsAcc {
 impl StatsAcc {
     fn sample(&mut self) -> Option<PhoneStats> {
         let ports: Vec<u16> = match current_pool() {
-            Some(p) => p.backends.iter().filter(|b| b.alive.load(Ordering::SeqCst)).map(|b| b.socks).collect(),
+            Some(p) => p.list().iter().filter(|b| b.usable()).map(|b| b.socks).collect(),
             None => vec![PORT],
         };
         let mut any = false;
@@ -295,7 +293,7 @@ fn chosen_set(ready: &[Dev]) -> Vec<Dev> {
 fn device_status(connected: bool) -> (String, Option<Dev>, Vec<Dev>) {
     let scan = scan_devices();
     if let Some(p) = current_pool() {
-        for b in &p.backends {
+        for b in p.list().iter() {
             if !scan.ready.iter().any(|d| d.serial == b.serial) {
                 b.alive.store(false, Ordering::SeqCst);
             }
@@ -303,7 +301,7 @@ fn device_status(connected: bool) -> (String, Option<Dev>, Vec<Dev>) {
         let chosen = scan
             .ready
             .iter()
-            .find(|d| p.backends.iter().any(|b| b.serial == d.serial))
+            .find(|d| p.list().iter().any(|b| b.serial == d.serial))
             .cloned();
         if let Some(d) = &chosen {
             *SELECTED.lock().unwrap() = Some(d.serial.clone());
@@ -354,7 +352,7 @@ fn socks_probe() -> bool {
     match current_pool() {
         Some(p) => {
             // every phone is checked: one that answers again is let back in, one that does not is skipped
-            for b in &p.backends {
+            for b in p.list().iter() {
                 let mut ok = socks_probe_port(b.socks);
                 if !ok {
                     // a phone that was unplugged and plugged back lost its adb forwards: put them back
@@ -652,7 +650,7 @@ fn remove_forwards() {
     }
     // the phones of a multi-phone connection
     if let Some(pool) = POOL.lock().unwrap().take() {
-        for b in &pool.backends {
+        for b in pool.list().iter() {
             for p in [b.socks, b.gw] {
                 let _ = adb_on(&b.serial, &["forward", "--remove", &format!("tcp:{p}")]);
             }
@@ -1072,7 +1070,7 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
 /// Tell the phone app to stop sharing (so "disconnect" on the PC also switches the phone off).
 fn stop_phone() {
     if let Some(pool) = current_pool() {
-        for b in &pool.backends {
+        for b in pool.list().iter() {
             let _ = adb_on(&b.serial, &[
                 "shell", "am", "broadcast",
                 "-n", &format!("{PKG}/.StopReceiver"),
@@ -1763,7 +1761,7 @@ fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
 
     // a phone is "on" when it takes part in the next (or the current) connection
     let in_use: Vec<String> = match current_pool() {
-        Some(p) => p.backends.iter().map(|b| b.serial.clone()).collect(),
+        Some(p) => p.list().iter().map(|b| b.serial.clone()).collect(),
         None => chosen_set(&s.devices).into_iter().map(|d| d.serial).collect(),
     };
     let chips: Vec<DeviceItem> = s
@@ -2774,12 +2772,7 @@ fn main() {
             }
             // every phone of the connection (or the one phone)
             let phones: Vec<(String, u16)> = match current_pool() {
-                Some(p) => p
-                    .backends
-                    .iter()
-                    .filter(|b| b.alive.load(Ordering::SeqCst))
-                    .map(|b| (b.name.clone(), b.socks))
-                    .collect(),
+                Some(p) => p.list().iter().filter(|b| b.usable()).map(|b| (b.name.clone(), b.socks)).collect(),
                 None => vec![("گوشی".to_string(), PORT)],
             };
             let job = dl::start(url.to_string(), phones);

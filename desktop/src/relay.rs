@@ -122,24 +122,51 @@ fn fail(c: &mut TcpStream) -> io::Result<()> {
     c.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0])
 }
 
+/// "1.2.3.4" / "example.com" and the port, out of the raw ADDR + PORT bytes of a SOCKS5 request.
+fn dest_of(atyp: u8, addr: &[u8]) -> Option<(String, u16)> {
+    let n = addr.len();
+    if n < 2 {
+        return None;
+    }
+    let port = u16::from_be_bytes([addr[n - 2], addr[n - 1]]);
+    let host = match atyp {
+        1 if n == 6 => format!("{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3]),
+        3 if n > 3 => String::from_utf8_lossy(&addr[1..n - 2]).to_string(),
+        _ => return None,
+    };
+    Some((host, port))
+}
+
 fn tcp_connect(mut c: TcpStream, pool: &Pool, head: [u8; 4], addr: &[u8]) -> io::Result<()> {
+    let dest = dest_of(head[3], addr);
+    // a program the user pinned to one phone always goes there (when that phone works)
+    let pinned: Option<String> = match (&dest, pool.has_pins()) {
+        (Some((h, p)), true) => {
+            crate::procmap::lookup(h, *p, Duration::from_millis(500)).and_then(|app| pool.pin_of(&app))
+        }
+        _ => None,
+    };
     // try the phones one after the other: a phone that does not answer is marked dead and skipped
     let mut skip: Vec<usize> = Vec::new();
-    let (mut p, _lease) = loop {
+    let (mut p, lease) = loop {
         let key = &addr[..addr.len().saturating_sub(2)]; // the site, without the port
-        let Some(lease) = pool.pick(Some(key), false, &skip) else {
-            return fail(&mut c);
+        let lease = match pinned.as_deref().and_then(|s| pool.pick_pinned(s, false, &skip)) {
+            Some(l) => l,
+            None => match pool.pick(Some(key), false, &skip) {
+                Some(l) => l,
+                None => return fail(&mut c),
+            },
         };
         let idx = pool.index_of(lease.backend()).unwrap_or(0);
         let port = lease.backend().socks;
         match open_socks(port) {
             Ok(p) => break (p, lease),
             Err(_) => {
-                if pool.backends.len() > 1 {
+                if pool.len() > 1 {
                     lease.backend().alive.store(false, Ordering::SeqCst);
                 }
                 skip.push(idx);
-                if skip.len() >= pool.backends.len() {
+                if skip.len() >= pool.len() {
                     return fail(&mut c);
                 }
             }
@@ -157,23 +184,41 @@ fn tcp_connect(mut c: TcpStream, pool: &Pool, head: [u8; 4], addr: &[u8]) -> io:
     }
     c.set_read_timeout(None)?;
     p.set_read_timeout(None)?;
-    pipe(c, p);
+    let label = dest.map(|(h, pt)| format!("{h}:{pt}")).unwrap_or_default();
+    let guard = pool.begin(lease.backend(), label, String::new());
+    guard.flow.hold(&c, &p);
+    pipe(c, p, &guard.flow);
     Ok(())
 }
 
-/// Copy both directions until either side closes.
-fn pipe(a: TcpStream, b: TcpStream) {
+/// Copy both directions until either side closes, counting the bytes of the connection.
+fn pipe(a: TcpStream, b: TcpStream, flow: &Arc<crate::pool::Flow>) {
     let (Ok(mut a2), Ok(mut b2)) = (a.try_clone(), b.try_clone()) else { return };
     let (mut a1, mut b1) = (a, b);
+    let f2 = flow.clone();
     let t = std::thread::spawn(move || {
-        let _ = io::copy(&mut b2, &mut a2);
+        copy_counting(&mut b2, &mut a2, &f2.down);
         let _ = a2.shutdown(Shutdown::Both);
         let _ = b2.shutdown(Shutdown::Both);
     });
-    let _ = io::copy(&mut a1, &mut b1);
+    copy_counting(&mut a1, &mut b1, &flow.up);
     let _ = b1.shutdown(Shutdown::Both);
     let _ = a1.shutdown(Shutdown::Both);
     let _ = t.join();
+}
+
+fn copy_counting(from: &mut TcpStream, to: &mut TcpStream, counter: &std::sync::atomic::AtomicU64) {
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if to.write_all(&buf[..n]).is_err() {
+            break;
+        }
+        counter.fetch_add(n as u64, Ordering::Relaxed);
+    }
 }
 
 fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Result<()> {
@@ -191,7 +236,7 @@ fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Re
             Ok(g) => break (g, lease),
             Err(_) => {
                 skip.push(idx);
-                if skip.len() >= pool.backends.len() {
+                if skip.len() >= pool.len() {
                     return fail(&mut c);
                 }
             }
@@ -397,7 +442,7 @@ mod tests {
         let w = web();
         let held: Vec<TcpStream> = (0..30).filter_map(|_| through(rp, w, None)).collect();
         assert_eq!(held.len(), 30);
-        let loads: Vec<usize> = pool.backends.iter().map(|b| b.active.load(Ordering::SeqCst)).collect();
+        let loads: Vec<usize> = pool.list().iter().map(|b| b.active.load(Ordering::SeqCst)).collect();
         assert_eq!(loads.iter().sum::<usize>(), 30);
         for l in &loads {
             assert_eq!(*l, 10, "uneven spread: {loads:?}");
@@ -411,7 +456,7 @@ mod tests {
         let w = web();
         let held: Vec<TcpStream> = (0..12).filter_map(|_| through(rp, w, Some("localhost"))).collect();
         assert_eq!(held.len(), 12);
-        let loads: Vec<usize> = pool.backends.iter().map(|b| b.active.load(Ordering::SeqCst)).collect();
+        let loads: Vec<usize> = pool.list().iter().map(|b| b.active.load(Ordering::SeqCst)).collect();
         assert_eq!(loads.iter().filter(|l| **l == 12).count(), 1, "not sticky: {loads:?}");
         relay.stop();
     }
@@ -425,7 +470,7 @@ mod tests {
             l.local_addr().unwrap().port()
         };
         let mut backends: Vec<Backend> = Vec::new();
-        for (i, b) in pool.backends.iter().enumerate() {
+        for (i, b) in pool.list().iter().enumerate() {
             backends.push(Backend::new(&b.serial, &b.name, if i == 1 { dead } else { b.socks }, 0, false));
         }
         relay.stop();
@@ -438,8 +483,8 @@ mod tests {
         let held: Vec<TcpStream> = (0..12).filter_map(|_| through(port2, w, None)).collect();
         let _ = rp;
         assert_eq!(held.len(), 12, "connections must still work with one dead phone");
-        assert!(!pool2.backends[1].alive.load(Ordering::SeqCst), "the dead phone should be marked");
-        assert_eq!(pool2.backends[1].active.load(Ordering::SeqCst), 0);
+        assert!(!pool2.list()[1].alive.load(Ordering::SeqCst), "the dead phone should be marked");
+        assert_eq!(pool2.list()[1].active.load(Ordering::SeqCst), 0);
         relay2.stop();
     }
 }
