@@ -9,11 +9,11 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::pool::Pool;
+use crate::pool::{Backend, Pool};
 
 const FLAG_KEEPALIVE: u8 = 0x01;
 const FLAG_DATA: u8 = 0x02;
@@ -22,15 +22,24 @@ const CONN_ID: u16 = 1;
 
 pub struct Relay {
     stop: Arc<AtomicBool>,
+    pool: Arc<Pool>,
 }
 
 impl Relay {
     /// Listen on 127.0.0.1:`listen_port` and spread the connections over the phones of `pool`.
     pub fn start(listen_port: u16, pool: Arc<Pool>) -> io::Result<Relay> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, listen_port))?;
+        let r = Relay { stop: Arc::new(AtomicBool::new(false)), pool };
+        r.listen(listen_port, None)?;
+        Ok(r)
+    }
+
+    /// One more door into the relay. With `forced = Some(i)` everything that comes in here goes to
+    /// phone number `i` (used for programs the user moved to a particular phone).
+    pub fn listen(&self, port: u16, forced: Option<usize>) -> io::Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
         listener.set_nonblocking(true)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let st = stop.clone();
+        let st = self.stop.clone();
+        let pool = self.pool.clone();
         std::thread::spawn(move || {
             while !st.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -38,7 +47,7 @@ impl Relay {
                         let st2 = st.clone();
                         let pool2 = pool.clone();
                         std::thread::spawn(move || {
-                            let _ = handle(c, pool2, st2);
+                            let _ = handle(c, pool2, st2, forced);
                         });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -48,7 +57,7 @@ impl Relay {
                 }
             }
         });
-        Ok(Relay { stop })
+        Ok(())
     }
 
     pub fn stop(&self) {
@@ -80,7 +89,18 @@ fn read_addr(s: &mut impl Read, atyp: u8) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn handle(mut c: TcpStream, pool: Arc<Pool>, stop: Arc<AtomicBool>) -> io::Result<()> {
+/// The site name of a SOCKS5 destination (without the port), for the per-phone site list.
+fn host_of(atyp: u8, addr: &[u8]) -> String {
+    let body = &addr[..addr.len().saturating_sub(2)];
+    match atyp {
+        1 if body.len() == 4 => format!("{}.{}.{}.{}", body[0], body[1], body[2], body[3]),
+        3 if !body.is_empty() => String::from_utf8_lossy(&body[1..]).to_lowercase(),
+        4 => "IPv6".to_string(),
+        _ => String::new(),
+    }
+}
+
+fn handle(mut c: TcpStream, pool: Arc<Pool>, stop: Arc<AtomicBool>, forced: Option<usize>) -> io::Result<()> {
     c.set_nonblocking(false)?;
     c.set_nodelay(true)?;
     c.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -98,8 +118,8 @@ fn handle(mut c: TcpStream, pool: Arc<Pool>, stop: Arc<AtomicBool>) -> io::Resul
     c.read_exact(&mut head)?;
     let addr = read_addr(&mut c, head[3])?;
     match head[1] {
-        1 => tcp_connect(c, &pool, head, &addr),
-        3 => udp_associate(c, &pool, stop),
+        1 => tcp_connect(c, &pool, head, &addr, forced),
+        3 => udp_associate(c, &pool, stop, forced),
         _ => c.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]),
     }
 }
@@ -122,12 +142,19 @@ fn fail(c: &mut TcpStream) -> io::Result<()> {
     c.write_all(&[5, 1, 0, 1, 0, 0, 0, 0, 0, 0])
 }
 
-fn tcp_connect(mut c: TcpStream, pool: &Pool, head: [u8; 4], addr: &[u8]) -> io::Result<()> {
+fn take(pool: &Pool, forced: Option<usize>, key: Option<&[u8]>, need_udp: bool, skip: &[usize]) -> Option<crate::pool::Lease> {
+    match forced {
+        Some(i) => pool.pick_forced(i, key, need_udp, skip),
+        None => pool.pick(key, need_udp, skip),
+    }
+}
+
+fn tcp_connect(mut c: TcpStream, pool: &Pool, head: [u8; 4], addr: &[u8], forced: Option<usize>) -> io::Result<()> {
     // try the phones one after the other: a phone that does not answer is marked dead and skipped
     let mut skip: Vec<usize> = Vec::new();
-    let (mut p, _lease) = loop {
+    let (mut p, lease) = loop {
         let key = &addr[..addr.len().saturating_sub(2)]; // the site, without the port
-        let Some(lease) = pool.pick(Some(key), false, &skip) else {
+        let Some(lease) = take(pool, forced, Some(key), false, &skip) else {
             return fail(&mut c);
         };
         let idx = pool.index_of(lease.backend()).unwrap_or(0);
@@ -157,33 +184,64 @@ fn tcp_connect(mut c: TcpStream, pool: &Pool, head: [u8; 4], addr: &[u8]) -> io:
     }
     c.set_read_timeout(None)?;
     p.set_read_timeout(None)?;
-    pipe(c, p);
+    let be = lease.backend().clone();
+    let id = be.track(&c);
+    pipe(c, p, &be, host_of(head[3], addr));
+    be.untrack(id);
     Ok(())
 }
 
-/// Copy both directions until either side closes.
-fn pipe(a: TcpStream, b: TcpStream) {
+/// Copy one direction, adding what passes to the phone's counter and (in big steps) to its site list.
+fn copy_count<F: FnMut(u64)>(from: &mut TcpStream, to: &mut TcpStream, total: &AtomicU64, mut flush: F) {
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut pending = 0u64;
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if to.write_all(&buf[..n]).is_err() {
+            break;
+        }
+        total.fetch_add(n as u64, Ordering::Relaxed);
+        pending += n as u64;
+        if pending >= 256 * 1024 {
+            flush(pending);
+            pending = 0;
+        }
+    }
+    if pending > 0 {
+        flush(pending);
+    }
+}
+
+/// Copy both directions until either side closes (`a` = the program, `b` = the phone).
+fn pipe(a: TcpStream, b: TcpStream, be: &Arc<Backend>, host: String) {
     let (Ok(mut a2), Ok(mut b2)) = (a.try_clone(), b.try_clone()) else { return };
     let (mut a1, mut b1) = (a, b);
+    let (be_down, host_down) = (be.clone(), host.clone());
     let t = std::thread::spawn(move || {
-        let _ = io::copy(&mut b2, &mut a2);
+        let be2 = be_down.clone();
+        copy_count(&mut b2, &mut a2, &be_down.down, |n| be2.add_host(&host_down, 0, n));
         let _ = a2.shutdown(Shutdown::Both);
         let _ = b2.shutdown(Shutdown::Both);
     });
-    let _ = io::copy(&mut a1, &mut b1);
+    copy_count(&mut a1, &mut b1, &be.up, |n| be.add_host(&host, n, 0));
     let _ = b1.shutdown(Shutdown::Both);
     let _ = a1.shutdown(Shutdown::Both);
     let _ = t.join();
 }
 
-fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Result<()> {
+fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>, forced: Option<usize>) -> io::Result<()> {
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     udp.set_read_timeout(Some(Duration::from_millis(400)))?;
     let port = udp.local_addr()?.port();
     // the whole association stays on one phone (one UDP "flow" per phone)
     let mut skip: Vec<usize> = Vec::new();
     let (gwc, _lease) = loop {
-        let Some(lease) = pool.pick(None, true, &skip) else {
+        let Some(lease) = take(pool, forced, None, true, &skip) else {
             return fail(&mut c);
         };
         let idx = pool.index_of(lease.backend()).unwrap_or(0);
@@ -200,14 +258,16 @@ fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Re
     gwc.set_nodelay(true)?;
     c.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, (port >> 8) as u8, port as u8])?;
     c.set_read_timeout(None)?;
+    let be = _lease.backend().clone();
+    let conn_id = be.track(&c);
 
     let alive = Arc::new(AtomicBool::new(true));
     let client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
 
     // client -> phone
     let t_up = {
-        let (udp, mut g, alive, client, stop) =
-            (udp.try_clone()?, gwc.try_clone()?, alive.clone(), client.clone(), stop.clone());
+        let (udp, mut g, alive, client, stop, be) =
+            (udp.try_clone()?, gwc.try_clone()?, alive.clone(), client.clone(), stop.clone(), be.clone());
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 65_536];
             while alive.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
@@ -231,6 +291,7 @@ fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Re
                     if g.write_all(&frame).is_err() {
                         break;
                     }
+                    be.up.fetch_add(frame.len() as u64, Ordering::Relaxed);
                 }
             }
             alive.store(false, Ordering::SeqCst);
@@ -240,7 +301,8 @@ fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Re
 
     // phone -> client
     let t_down = {
-        let (udp, mut g, alive, client) = (udp.try_clone()?, gwc.try_clone()?, alive.clone(), client.clone());
+        let (udp, mut g, alive, client, be) =
+            (udp.try_clone()?, gwc.try_clone()?, alive.clone(), client.clone(), be.clone());
         std::thread::spawn(move || {
             loop {
                 let mut len = [0u8; 2];
@@ -253,6 +315,7 @@ fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Re
                     break;
                 }
                 if let Some(dg) = frame_to_socks(&p) {
+                    be.down.fetch_add(n as u64, Ordering::Relaxed);
                     if let Some(to) = *client.lock().unwrap() {
                         let _ = udp.send_to(&dg, to);
                     }
@@ -280,6 +343,7 @@ fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Re
     let _ = gwc.shutdown(Shutdown::Both);
     let _ = t_up.join();
     let _ = t_down.join();
+    be.untrack(conn_id);
     Ok(())
 }
 
