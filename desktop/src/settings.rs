@@ -23,6 +23,8 @@ pub struct Settings {
     pub split_pref: u8,
     /// several phones: keep each site on the same phone (the same IP), instead of the fastest spread
     pub pool_sticky: bool,
+    /// show which program uses which phone (needs the sing-box engine, also with one phone)
+    pub app_monitor: bool,
 }
 
 impl Default for Settings {
@@ -36,6 +38,7 @@ impl Default for Settings {
             split_mode: 0,
             split_pref: 1,
             pool_sticky: false,
+            app_monitor: false,
         }
     }
 }
