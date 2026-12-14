@@ -23,6 +23,14 @@ pub struct Settings {
     pub split_pref: u8,
     /// several phones: keep each site on the same phone (the same IP), instead of the fastest spread
     pub pool_sticky: bool,
+    /// programs moved to one particular phone: (program path, phone serial number)
+    pub app_pins: Vec<(String, String)>,
+    /// default folder for downloads ("" = the Downloads folder)
+    pub dl_dir: String,
+    /// put every download in a folder for its kind (Music, Videos, Pictures, Files, Other)
+    pub dl_sort: bool,
+    /// 0 = all phones work on one file at a time, 1 = every phone takes a different file
+    pub dl_mode: u8,
 }
 
 impl Default for Settings {
@@ -36,6 +44,10 @@ impl Default for Settings {
             split_mode: 0,
             split_pref: 1,
             pool_sticky: false,
+            app_pins: Vec::new(),
+            dl_dir: String::new(),
+            dl_sort: false,
+            dl_mode: 0,
         }
     }
 }
@@ -57,6 +69,9 @@ pub fn load() -> Settings {
     // the old "block these programs" mode is gone from the UI
     if s.split_mode == 3 {
         s.split_mode = 0;
+    }
+    if s.dl_mode > 1 {
+        s.dl_mode = 0;
     }
     if s.split_pref != 1 && s.split_pref != 2 {
         s.split_pref = if s.split_mode == 2 { 2 } else { 1 };
