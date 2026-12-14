@@ -533,7 +533,7 @@ component NavItem inherits Rectangle {
     in property <string> label;
     in property <bool> active;
     callback clicked;
-    height: 56px;
+    height: 51px;
     border-radius: 18px;
     background: root.active ? Pal.acc.with-alpha(0.15) : (ta.has-hover ? Pal.soft : transparent);
     animate background { duration: 160ms; }
@@ -566,6 +566,238 @@ component NavItem inherits Rectangle {
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+    }
+}
+
+
+export struct PhoneItem {
+    serial: string,
+    name: string,
+    // 0 = carrying the connection, 1 = switched off, 2 = lost, 3 = plugged in but not in this connection,
+    // 4 = will be used by the next connection, 5 = will not be used by the next connection
+    state: int,
+    state-text: string,
+    used: string,
+    down: string,
+    up: string,
+    conns: string,
+    can-off: bool,
+    can-on: bool,
+    action-text: string,
+}
+export struct PhoneApp {
+    key: string,
+    name: string,
+    letter: string,
+    usage: string,
+    rate: string,
+    on-text: string,
+    pinned: string,
+    can-move: bool,
+}
+
+component PhoneStatCell inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    horizontal-stretch: 1;
+    preferred-width: 10px;
+    height: 46px;
+    border-radius: 16px;
+    background: Pal.inset;
+    VerticalLayout {
+        alignment: center;
+        spacing: 1px;
+        Text {
+            text: "\u{200F}" + root.label;
+            font-size: 10.5px;
+            color: Pal.mute;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.value;
+            font-size: 12.5px;
+            font-weight: 700;
+            color: Pal.text;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component PhoneCard inherits Rectangle {
+    in property <PhoneItem> p;
+    callback off();
+    callback on();
+    property <float> appear: 0;
+    property <bool> live: root.p.state == 0;
+    opacity: root.appear;
+    animate appear { duration: 260ms; easing: ease-out; }
+    init => { root.appear = 1; }
+    height: root.live ? 122px : 70px;
+    animate height { duration: 220ms; easing: ease-in-out; }
+    clip: true;
+    background: Pal.card;
+    border-width: 1px;
+    border-color: root.p.state == 2 ? Pal.err-line : (card-ta.has-hover ? Pal.soft-hi : Pal.line);
+    animate border-color { duration: 160ms; }
+    border-radius: 24px;
+    card-ta := TouchArea { }
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 10px;
+            height: 46px;
+            if root.p.can-off || root.p.can-on : VerticalLayout {
+                alignment: center;
+                SoftButton {
+                    width: 88px;
+                    text: "\u{200F}" + root.p.action-text;
+                    clicked => {
+                        if (root.p.can-off) { root.off(); } else { root.on(); }
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: root.p.name;
+                    font-size: 14.5px;
+                    font-weight: 700;
+                    color: Pal.text;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+                Text {
+                    text: "\u{200F}" + root.p.state-text;
+                    font-size: 11.5px;
+                    color: root.p.state == 2 ? Pal.err-text : Pal.mute;
+                    horizontal-alignment: right;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 12px;
+                    height: 12px;
+                    border-radius: 6px;
+                    background: root.p.state == 0 ? #3DDC84 : (root.p.state == 2 ? Pal.err-text : (root.p.state == 4 ? Pal.acc : Pal.dot-off));
+                    animate background { duration: 300ms; }
+                    // a calm pulse while the phone is carrying traffic
+                    opacity: root.p.state == 0 ? 0.65 + 0.35 * Math.abs(Math.sin(180deg * (animation-tick() / 1.4s))) : 1.0;
+                }
+            }
+        }
+        if root.live : HorizontalLayout {
+            spacing: 8px;
+            height: 46px;
+            PhoneStatCell { label: "دانلود"; value: root.p.down; }
+            PhoneStatCell { label: "آپلود"; value: root.p.up; }
+            PhoneStatCell { label: "مصرف"; value: root.p.used; }
+            PhoneStatCell { label: "اتصال باز"; value: root.p.conns; }
+        }
+    }
+}
+
+component AppUseRow inherits Rectangle {
+    in property <PhoneApp> a;
+    in property <[PhoneItem]> targets;
+    callback move(string);
+    callback auto();
+    property <float> appear: 0;
+    opacity: root.appear;
+    animate appear { duration: 240ms; easing: ease-out; }
+    init => { root.appear = 1; }
+    height: root.a.can-move ? 98px : 60px;
+    animate height { duration: 200ms; easing: ease-in-out; }
+    background: Pal.card;
+    border-width: 1px;
+    border-color: row-ta.has-hover ? Pal.soft-hi : Pal.line;
+    animate border-color { duration: 160ms; }
+    border-radius: 22px;
+    row-ta := TouchArea { }
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 10px;
+            height: 40px;
+            VerticalLayout {
+                alignment: center;
+                spacing: 1px;
+                Text {
+                    text: root.a.rate;
+                    font-size: 12.5px;
+                    font-weight: 700;
+                    color: Pal.lo;
+                }
+                Text {
+                    text: root.a.usage;
+                    font-size: 11px;
+                    color: Pal.mute;
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                spacing: 1px;
+                Text {
+                    text: root.a.name;
+                    font-size: 13.5px;
+                    font-weight: 700;
+                    color: Pal.text;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+                Text {
+                    text: "\u{200F}" + root.a.on-text;
+                    font-size: 11px;
+                    color: Pal.mute;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                }
+            }
+            Rectangle {
+                width: 36px;
+                height: 36px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 18px;
+                background: Pal.acc.with-alpha(0.16);
+                Text {
+                    text: root.a.letter;
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Pal.lo;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        if root.a.can-move : HorizontalLayout {
+            spacing: 6px;
+            alignment: end;
+            height: 28px;
+            for t in root.targets : HorizontalLayout {
+                if t.state == 0 : Chip {
+                    text: t.name;
+                    selected: root.a.pinned == t.serial;
+                    clicked => { root.move(t.serial); }
+                }
+            }
+            Chip {
+                text: "\u{200F}" + "خودکار";
+                selected: root.a.pinned == "";
+                clicked => { root.auto(); }
+            }
+        }
     }
 }
 
@@ -678,9 +910,9 @@ export component MainWindow inherits Window {
     title: "ShareNet";
     icon: @image-url("../../assets/icon.png");
     preferred-width: 900px;
-    preferred-height: 580px;
+    preferred-height: 620px;
     min-width: 780px;
-    min-height: 560px;
+    min-height: 590px;
     background: Pal.bg;
     default-font-family: "Vazirmatn";
     default-font-size: 14px;
@@ -752,6 +984,17 @@ export component MainWindow inherits Window {
     callback dl-cancel();
     callback dl-open-folder();
     // several phones: keep every site on the same phone (the same IP)
+
+    in-out property <[PhoneItem]> phones: [];
+    in-out property <[PhoneApp]> phone-apps: [];
+    in-out property <string> phones-note: "";
+    in-out property <bool> app-monitor: false;
+    callback phone-off(string);
+    callback phone-on(string);
+    callback app-move(string, string);
+    callback app-auto(string);
+    callback app-monitor-toggled(bool);
+    callback open-phones();
     in-out property <bool> pool-sticky: false;
     callback sticky-toggled(bool);
     callback open-stats();
@@ -911,6 +1154,15 @@ export component MainWindow inherits Window {
                             root.view = root.base-view;
                             root.back-clicked();
                         }
+                    }
+                }
+                NavItem {
+                    icon: "M8 3 H16 V21 H8 Z M11 18 H13";
+                    label: "گوشی‌ها";
+                    active: root.view == 7;
+                    clicked => {
+                        root.view = 7;
+                        root.open-phones();
                     }
                 }
                 NavItem {
@@ -1503,6 +1755,83 @@ export component MainWindow inherits Window {
                                         text: "\u{200F}" + "باز کردن پوشه";
                                         clicked => { root.dl-open-folder(); }
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.shown == 7 : Page {
+                        Text {
+                            text: "\u{200F}" + "گوشی‌ها";
+                            font-size: 22px;
+                            font-weight: 700;
+                            color: Pal.text;
+                            horizontal-alignment: right;
+                        }
+                        Text {
+                            text: "\u{200F}" + "هر گوشی چقدر مصرف کرده، سرعتش چنده و کدوم برنامه ازش استفاده می‌کنه";
+                            font-size: 12.5px;
+                            color: Pal.mute;
+                            horizontal-alignment: right;
+                            wrap: word-wrap;
+                        }
+                        Flickable {
+                            vertical-stretch: 1;
+                            content-height: ph-col.preferred-height;
+                            ph-col := VerticalLayout {
+                                width: parent.width;
+                                spacing: 10px;
+                                padding-top: 6px;
+                                padding-bottom: 10px;
+                                if root.phones-note != "" : Note {
+                                    text: root.phones-note;
+                                    info: true;
+                                }
+                                if root.phones.length == 0 : Text {
+                                    text: "\u{200F}" + "هیچ گوشی‌ای وصل نیست. گوشی رو با کابل وصل کن و USB debugging رو روشن کن";
+                                    font-size: 13px;
+                                    color: Pal.mute;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                for p in root.phones : PhoneCard {
+                                    p: p;
+                                    off => { root.phone-off(p.serial); }
+                                    on => { root.phone-on(p.serial); }
+                                }
+                                Rectangle { height: 4px; }
+                                Text {
+                                    text: "\u{200F}" + "برنامه‌ها";
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    color: Pal.text;
+                                    horizontal-alignment: right;
+                                }
+                                Text {
+                                    text: "\u{200F}" + "هر برنامه رو می‌تونی به یه گوشی مشخص بفرستی. روی اسم گوشی بزن تا برنامه از همون بره؛ «خودکار» یعنی بین همه پخش بشه";
+                                    font-size: 12px;
+                                    color: Pal.mute;
+                                    horizontal-alignment: right;
+                                    wrap: word-wrap;
+                                }
+                                ToggleCard {
+                                    title: "دیدن مصرف هر برنامه";
+                                    desc: "با یه گوشی هم از موتور sing-box استفاده می‌شه؛ از اتصال بعدی اعمال می‌شه. با چند گوشی همیشه روشنه";
+                                    on: root.app-monitor;
+                                    toggled(v) => { root.app-monitor-toggled(v); }
+                                }
+                                if root.connected && root.phone-apps.length == 0 : Text {
+                                    text: "\u{200F}" + "هنوز برنامه‌ای از گوشی‌ها استفاده نکرده، یا این اتصال بدون گزارش برنامه‌ها بالا اومده";
+                                    font-size: 12.5px;
+                                    color: Pal.dim;
+                                    horizontal-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                for a in root.phone-apps : AppUseRow {
+                                    a: a;
+                                    targets: root.phones;
+                                    move(serial) => { root.app-move(a.key, serial); }
+                                    auto => { root.app-auto(a.key); }
                                 }
                             }
                         }

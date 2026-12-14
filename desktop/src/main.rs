@@ -241,6 +241,43 @@ fn adb_with(sel: Option<String>, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Friendly phone names, read from the phone once ("Samsung Galaxy S21" instead of "SM G991B").
+static TITLES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn prop(serial: &str, name: &str) -> String {
+    adb_on(serial, &["shell", "getprop", name]).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+fn device_title(serial: &str, model: &str) -> String {
+    if let Some(t) = TITLES.lock().unwrap().get(serial) {
+        return t.clone();
+    }
+    let market = {
+        let a = prop(serial, "ro.product.marketname");
+        if a.is_empty() { prop(serial, "ro.config.marketing_name") } else { a }
+    };
+    let maker = capitalize(&prop(serial, "ro.product.manufacturer"));
+    let base = if !market.is_empty() { market } else { model.to_string() };
+    let title = if maker.is_empty() || base.to_lowercase().contains(&maker.to_lowercase()) {
+        base
+    } else {
+        format!("{maker} {base}")
+    };
+    if !title.is_empty() && title != serial {
+        TITLES.lock().unwrap().insert(serial.to_string(), title.clone());
+    }
+    title
+}
+
 struct Scan {
     ready: Vec<Dev>,
     unauthorized: bool,
@@ -261,6 +298,7 @@ fn scan_devices() -> Scan {
                         .find_map(|t| t.strip_prefix("model:"))
                         .map(|m| m.replace('_', " "))
                         .unwrap_or_else(|| serial.to_string());
+                    let name = device_title(serial, &name);
                     ready.push(Dev { serial: serial.to_string(), name });
                 }
                 "unauthorized" => unauthorized = true,
