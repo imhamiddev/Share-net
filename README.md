@@ -64,7 +64,8 @@ To use the phone's VPN, turn it on before connecting. To disconnect, press the s
 - The Windows app asks for administrator rights when it starts. This is needed to create the virtual network adapter.
 - Internet usage comes from your phone's plan, so it counts against the phone's data allowance.
 - UDP traffic (online games, video calls) also goes through USB, as long as the phone app is up to date. If UDP does not work, use "Diagnostics → Update phone app", or turn UDP off in Settings.
-- Only one phone is used at a time. If several are connected, choose one on the main screen.
+- Several phones can work together: connections are spread over every plugged-in phone. The **Phones** page shows each phone's name, speed and usage, lets you switch one off, shows which programs use the internet, and moves a program to a particular phone.
+- The **Download** page takes one or many links, checks them first (size, whether phones can share the file, free disk space), then downloads them one after another. Either every phone works on one file, or every phone takes a different file. You can pause, resume, remove and retry, choose the default folder, and sort files into folders by kind (video, music, pictures, files, other).
 
 ## Troubleshooting
 
