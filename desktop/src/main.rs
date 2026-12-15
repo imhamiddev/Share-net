@@ -3186,6 +3186,7 @@ fn main() {
             CHECKS.lock().unwrap().clear();
             ui.set_check_items(ModelRc::new(VecModel::from(Vec::<CheckItem>::new())));
             ui.set_check_open(true);
+            ui.set_check_ok(0);
             ui.set_check_busy(true);
             let ports: Vec<u16> = dl_phones().iter().map(|p| p.1).collect();
             let weak2 = weak.clone();
@@ -3209,6 +3210,7 @@ fn main() {
                 *CHECKS.lock().unwrap() = all.into_iter().map(|(_, u, c)| (u, c)).collect();
                 let _ = weak2.upgrade_in_event_loop(move |ui| {
                     ui.set_check_items(ModelRc::new(VecModel::from(check_items())));
+                    ui.set_check_ok(CHECKS.lock().unwrap().iter().filter(|(_, c)| c.ok).count() as i32);
                     ui.set_check_busy(false);
                 });
             });
