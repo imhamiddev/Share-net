@@ -58,7 +58,8 @@ component GhostButton inherits Rectangle {
     border-radius: 25px;
     border-width: 1px;
     border-color: Pal.line;
-    background: ta.has-hover ? Pal.soft : Pal.card;
+    background: ta.pressed ? Pal.soft-hi : (ta.has-hover ? Pal.soft : Pal.card);
+    animate background { duration: 150ms; }
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
@@ -81,7 +82,9 @@ component SoftButton inherits Rectangle {
     width: 96px;
     border-radius: 17px;
     background: ta.has-hover ? Pal.soft-hi : Pal.soft;
-    opacity: root.enabled ? 1.0 : 0.55;
+    animate background { duration: 150ms; }
+    opacity: !root.enabled ? 0.55 : (ta.pressed ? 0.8 : 1.0);
+    animate opacity { duration: 120ms; }
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
@@ -110,11 +113,14 @@ component Chip inherits Rectangle {
     height: 28px;
     border-radius: 20px;
     background: root.selected ? Pal.acc : ((ta.has-hover && root.enabled) ? Pal.soft-hi : Pal.soft);
-    opacity: (root.enabled || root.selected) ? 1.0 : 0.6;
+    opacity: (root.enabled || root.selected) ? (ta.pressed ? 0.8 : 1.0) : 0.6;
+    animate background { duration: 170ms; }
+    animate opacity { duration: 120ms; }
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
         Text {
+            animate color { duration: 170ms; }
             text: root.text;
             color: root.selected ? Pal.on-acc : Pal.lo;
             font-size: 12px;
@@ -162,6 +168,10 @@ component ToggleCard inherits Rectangle {
     border-width: 1px;
     border-color: Pal.line;
     border-radius: 24px;
+    property <float> appear: 0;
+    opacity: self.appear;
+    animate appear { duration: 260ms; easing: ease-out; }
+    init => { self.appear = 1; }
     HorizontalLayout {
         padding-left: 14px;
         padding-right: 14px;
@@ -549,6 +559,7 @@ component NavItem inherits Rectangle {
                 viewbox-height: 24;
                 commands: root.icon;
                 stroke: root.active ? Pal.acc : Pal.mute;
+                animate stroke { duration: 160ms; }
                 stroke-width: 1.9px;
                 stroke-line-cap: round;
                 stroke-line-join: round;
@@ -560,6 +571,7 @@ component NavItem inherits Rectangle {
             font-size: 11px;
             font-weight: 700;
             color: root.active ? Pal.lo : Pal.mute;
+            animate color { duration: 160ms; }
             horizontal-alignment: center;
         }
     }
@@ -801,7 +813,67 @@ component AppUseRow inherits Rectangle {
     }
 }
 
-export struct DlPhone { name: string, speed: string, frac: float }
+export struct DlItem { id: int, name: string, state: int, progress: float, size: string, speed: string, detail: string, category: int }
+export struct CheckItem { name: string, size: string, message: string, ok: bool, warn: bool, category: int }
+
+// small round icon button (pause, play, folder, trash ...)
+component IconBtn inherits Rectangle {
+    in property <string> icon;
+    in property <bool> danger: false;
+    callback clicked;
+    width: 34px;
+    height: 34px;
+    border-radius: 17px;
+    background: ta.pressed ? Pal.soft-hi : (ta.has-hover ? Pal.soft : transparent);
+    animate background { duration: 140ms; }
+    Path {
+        x: 7px;
+        y: 7px;
+        width: 20px;
+        height: 20px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.icon;
+        stroke: root.danger ? Pal.err-text : Pal.lo;
+        stroke-width: 2px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        animate stroke { duration: 140ms; }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// round badge with the icon of a file kind (0 other, 1 video, 2 music, 3 image, 4 file)
+component CatIcon inherits Rectangle {
+    in property <int> category;
+    width: 40px;
+    height: 40px;
+    border-radius: 20px;
+    background: Pal.acc.with-alpha(0.13);
+    Path {
+        x: 10px;
+        y: 10px;
+        width: 20px;
+        height: 20px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.category == 1 ? "M4 6 H15 V18 H4 Z M15 10 L21 7 V17 L15 14"
+            : root.category == 2 ? "M9 18 V6 L19 4 V16 M9 18 A2.5 2.5 0 1 1 4 18 A2.5 2.5 0 1 1 9 18 M19 16 A2.5 2.5 0 1 1 14 16 A2.5 2.5 0 1 1 19 16"
+            : root.category == 3 ? "M4 5 H20 V19 H4 Z M4 16 L9 11 L13 15 L16 12 L20 16"
+            : root.category == 4 ? "M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19"
+            : "M12 3 L21 8 V16 L12 21 L3 16 V8 Z";
+        stroke: Pal.lo;
+        stroke-width: 1.8px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+    }
+}
+
 
 export struct BarItem { label: string, frac: float, text: string, today: bool }
 
@@ -971,18 +1043,33 @@ export component MainWindow inherits Window {
     in-out property <string> stats-all: "0 B";
     in-out property <string> stats-time-all: "0:00";
     in-out property <string> stats-sessions: "0";
-    // multi-phone download page
-    in-out property <string> dl-url: "";
-    in-out property <int> dl-state: 0;
-    in-out property <string> dl-file: "";
-    in-out property <float> dl-progress: 0.0;
-    in-out property <string> dl-size: "";
-    in-out property <string> dl-speed: "";
-    in-out property <string> dl-error: "";
-    in-out property <[DlPhone]> dl-phones: [];
-    callback dl-start(string);
-    callback dl-cancel();
-    callback dl-open-folder();
+    // ---- download list
+    in-out property <[DlItem]> dl-items: [];
+    in-out property <int> dl-filter: 0;
+    in-out property <int> dl-mode: 0;
+    in-out property <bool> dl-sort: false;
+    in-out property <string> dl-dir-text: "";
+    in-out property <string> dl-links: "";
+    in-out property <string> dl-note: "";
+    in-out property <bool> check-open: false;
+    in-out property <bool> check-busy: false;
+    in-out property <int> check-ok: 0;
+    in-out property <[CheckItem]> check-items: [];
+    property <bool> dl-cfg-open: false;
+    callback dl-check(string);
+    callback dl-add-checked();
+    callback dl-check-close();
+    callback dl-pause(int);
+    callback dl-resume(int);
+    callback dl-retry(int);
+    callback dl-remove(int, bool);
+    callback dl-clear-finished();
+    callback dl-open-folder(int);
+    callback dl-mode-selected(int);
+    callback dl-sort-toggled(bool);
+    callback dl-pick-dir();
+    callback dl-reset-dir();
+
     // several phones: keep every site on the same phone (the same IP)
 
     in-out property <[PhoneItem]> phones: [];
@@ -1215,6 +1302,7 @@ export component MainWindow inherits Window {
                         height: 40px;
                         border-radius: 20px;
                         background: sw.has-hover ? Pal.soft : transparent;
+                        animate background { duration: 150ms; }
                         Path {
                             width: 22px;
                             height: 22px;
@@ -1253,6 +1341,10 @@ export component MainWindow inherits Window {
             if root.update-visible : VerticalLayout {
                 padding-top: 14px;
                 Rectangle {
+                    property <float> appear: 0;
+                    opacity: self.appear;
+                    animate appear { duration: 260ms; easing: ease-out; }
+                    init => { self.appear = 1; }
                     height: 50px;
                     clip: true;
                     background: Pal.card;
@@ -1299,6 +1391,10 @@ export component MainWindow inherits Window {
             if root.phone-outdated : VerticalLayout {
                 padding-top: 12px;
                 Rectangle {
+                    property <float> appear: 0;
+                    opacity: self.appear;
+                    animate appear { duration: 260ms; easing: ease-out; }
+                    init => { self.appear = 1; }
                     height: 54px;
                     background: Pal.card;
                     border-width: 1px;
@@ -1335,6 +1431,10 @@ export component MainWindow inherits Window {
             if root.kill-active : VerticalLayout {
                 padding-top: 12px;
                 Rectangle {
+                    property <float> appear: 0;
+                    opacity: self.appear;
+                    animate appear { duration: 260ms; easing: ease-out; }
+                    init => { self.appear = 1; }
                     height: 54px;
                     background: Pal.err-bg;
                     border-width: 1px;
@@ -1600,160 +1700,399 @@ export component MainWindow inherits Window {
                             horizontal-alignment: right;
                         }
                         Text {
-                            text: "\u{200F}" + "یه فایل بین همه‌ی گوشی‌های وصل‌شده تقسیم می‌شه و سرعتشون جمع می‌شه";
+                            text: "\u{200F}" + "لینک‌ها رو بذار؛ اول چک می‌شن، بعد یکی‌یکی (یا هر گوشی یه فایل) دانلود می‌شن";
                             font-size: 12.5px;
                             color: Pal.mute;
                             horizontal-alignment: right;
                             wrap: word-wrap;
                         }
-                        Rectangle { height: 6px; }
-                        HorizontalLayout {
-                            spacing: 10px;
-                            height: 52px;
-                            PrimaryButton {
-                                text: root.dl-state == 1 ? "…" : "شروع";
-                                min-width: 100px;
-                                enabled: root.dl-state != 1 && root.connected;
-                                clicked => { root.dl-start(root.dl-url); }
-                            }
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                background: Pal.card;
-                                border-width: 1px;
-                                border-color: Pal.line;
-                                border-radius: 26px;
-                                HorizontalLayout {
-                                    padding-left: 18px;
-                                    padding-right: 18px;
+                        Flickable {
+                            vertical-stretch: 1;
+                            content-height: dl-col.preferred-height + 8px;
+                            dl-col := VerticalLayout {
+                                width: parent.width;
+                                spacing: 8px;
+                                padding-top: 6px;
+
+                                // ---- links go here
+                                Rectangle {
+                                    height: 84px;
+                                    background: Pal.card;
+                                    border-width: 1px;
+                                    border-color: dl-input.has-focus ? Pal.acc : Pal.line;
+                                    animate border-color { duration: 160ms; }
+                                    border-radius: 24px;
                                     dl-input := TextInput {
-                                        text <=> root.dl-url;
+                                        x: 18px;
+                                        y: 12px;
+                                        width: parent.width - 36px;
+                                        height: parent.height - 24px;
+                                        text <=> root.dl-links;
                                         font-size: 13px;
                                         color: Pal.text;
-                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                        single-line: false;
                                         horizontal-alignment: left;
-                                        single-line: true;
-                                        accepted => { root.dl-start(root.dl-url); }
                                     }
-                                }
-                                if root.dl-url == "" && !dl-input.has-focus : Text {
-                                    text: "\u{200F}" + "لینک دانلود رو اینجا بچسبون";
-                                    color: Pal.dim;
-                                    font-size: 13px;
-                                    horizontal-alignment: right;
-                                    vertical-alignment: center;
-                                    x: 0px;
-                                    width: parent.width - 18px;
-                                }
-                            }
-                        }
-                        if !root.connected : Text {
-                            text: "\u{200F}" + "اول از صفحه‌ی خانه وصل شو، بعد لینک رو بذار";
-                            font-size: 12.5px;
-                            color: Pal.lo;
-                            horizontal-alignment: right;
-                        }
-                        Rectangle { height: 6px; }
-                        if root.dl-state != 0 : Rectangle {
-                            height: dl-box.preferred-height;
-                            background: Pal.card;
-                            border-width: 1px;
-                            border-color: Pal.line;
-                            border-radius: 24px;
-                            dl-box := VerticalLayout {
-                                padding: 18px;
-                                spacing: 10px;
-                                alignment: start;
-                                Text {
-                                    text: root.dl-file == "" ? "…" : root.dl-file;
-                                    font-size: 14px;
-                                    font-weight: 700;
-                                    color: Pal.text;
-                                    overflow: elide;
-                                    horizontal-alignment: left;
-                                }
-                                Rectangle {
-                                    height: 10px;
-                                    border-radius: 5px;
-                                    background: Pal.soft;
-                                    Rectangle {
+                                    if root.dl-links == "" && !dl-input.has-focus : Text {
+                                        text: "\u{200F}" + "لینک دانلود رو اینجا بچسبون (چند تا هم می‌شه؛ هر کدوم تو یه خط)";
+                                        color: Pal.dim;
+                                        font-size: 13px;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: top;
+                                        wrap: word-wrap;
                                         x: 0px;
-                                        width: parent.width * Math.min(1.0, Math.max(0.0, root.dl-progress));
-                                        height: parent.height;
-                                        border-radius: 5px;
-                                        background: root.dl-state == 3 ? Pal.err-text : Pal.acc;
-                                        animate width { duration: 300ms; }
+                                        y: 12px;
+                                        width: parent.width - 18px;
                                     }
                                 }
                                 HorizontalLayout {
-                                    Text {
-                                        text: root.dl-size;
-                                        font-size: 12.5px;
-                                        color: Pal.mute;
+                                    spacing: 8px;
+                                    height: 46px;
+                                    SoftButton {
+                                        width: 100px;
+                                        height: 46px;
+                                        text: root.dl-cfg-open ? "\u{200F}" + "بستن تنظیم" : "\u{200F}" + "تنظیمات";
+                                        clicked => { root.dl-cfg-open = !root.dl-cfg-open; }
+                                    }
+                                    SoftButton {
+                                        width: 110px;
+                                        height: 46px;
+                                        text: "\u{200F}" + "پاک‌کردن تمام‌شده‌ها";
+                                        clicked => { root.dl-clear-finished(); }
                                     }
                                     Rectangle { horizontal-stretch: 1; }
-                                    Text {
-                                        text: root.dl-state == 2 ? "\u{200F}" + "تموم شد" : root.dl-speed;
-                                        font-size: 14px;
-                                        font-weight: 700;
-                                        color: Pal.lo;
+                                    PrimaryButton {
+                                        text: root.check-busy ? "\u{200F}" + "دارم چک می‌کنم…" : "\u{200F}" + "چک و افزودن";
+                                        min-width: 170px;
+                                        height: 46px;
+                                        enabled: !root.check-busy && root.dl-links != "";
+                                        clicked => { root.dl-check(root.dl-links); }
                                     }
                                 }
-                                for ph in root.dl-phones : HorizontalLayout {
-                                    spacing: 10px;
-                                    height: 22px;
-                                    Text {
-                                        text: ph.speed;
-                                        font-size: 11.5px;
-                                        color: Pal.mute;
-                                        width: 80px;
-                                        vertical-alignment: center;
-                                    }
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        alignment: center;
-                                        Rectangle {
-                                            height: 6px;
-                                            border-radius: 3px;
-                                            background: Pal.soft;
+                                if root.dl-note != "" : Text {
+                                    text: "\u{200F}" + root.dl-note;
+                                    font-size: 12.5px;
+                                    color: Pal.lo;
+                                    horizontal-alignment: right;
+                                    wrap: word-wrap;
+                                }
+
+                                // ---- result of the link check: the user confirms before anything is added
+                                if root.check-open : Rectangle {
+                                    property <float> appear: 0;
+                                    opacity: self.appear;
+                                    animate appear { duration: 240ms; easing: ease-out; }
+                                    init => { self.appear = 1; }
+                                    height: chk-col.preferred-height;
+                                    background: Pal.card;
+                                    border-width: 1px;
+                                    border-color: Pal.line;
+                                    border-radius: 24px;
+                                    chk-col := VerticalLayout {
+                                        padding: 16px;
+                                        spacing: 10px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: end;
+                                            if root.check-busy : Spinner { }
+                                            Text {
+                                                text: root.check-busy ? "\u{200F}" + "دارم لینک‌ها رو چک می‌کنم…" : "\u{200F}" + "نتیجه‌ی بررسی لینک‌ها";
+                                                font-size: 14px;
+                                                font-weight: 700;
+                                                color: Pal.text;
+                                                horizontal-alignment: right;
+                                            }
+                                        }
+                                        for c in root.check-items : HorizontalLayout {
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                alignment: start;
+                                                Rectangle {
+                                                    width: 4px;
+                                                    height: 4px;
+                                                    background: transparent;
+                                                }
+                                                Text {
+                                                    text: c.size;
+                                                    font-size: 11.5px;
+                                                    color: Pal.mute;
+                                                    horizontal-alignment: left;
+                                                    width: 70px;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 2px;
+                                                Text {
+                                                    text: c.name;
+                                                    font-size: 13px;
+                                                    font-weight: 700;
+                                                    color: Pal.text;
+                                                    overflow: elide;
+                                                    horizontal-alignment: left;
+                                                }
+                                                Text {
+                                                    text: "\u{200F}" + c.message;
+                                                    font-size: 12px;
+                                                    color: !c.ok ? Pal.err-text : (c.warn ? Pal.lo : Pal.mute);
+                                                    wrap: word-wrap;
+                                                    horizontal-alignment: right;
+                                                }
+                                            }
                                             Rectangle {
-                                                x: 0px;
-                                                width: parent.width * Math.min(1.0, Math.max(0.0, ph.frac));
-                                                height: parent.height;
-                                                border-radius: 3px;
-                                                background: Pal.acc.with-alpha(0.75);
-                                                animate width { duration: 300ms; }
+                                                width: 24px;
+                                                height: 24px;
+                                                border-radius: 12px;
+                                                background: !c.ok ? Pal.err-bg : Pal.acc.with-alpha(0.15);
+                                                Path {
+                                                    x: 4px;
+                                                    y: 4px;
+                                                    width: 16px;
+                                                    height: 16px;
+                                                    viewbox-width: 24;
+                                                    viewbox-height: 24;
+                                                    commands: !c.ok ? "M7 7 L17 17 M17 7 L7 17" : (c.warn ? "M12 6 V13 M12 17.5 V18" : "M5 12.5 L10 17.5 L19 7");
+                                                    stroke: !c.ok ? Pal.err-text : Pal.lo;
+                                                    stroke-width: 2.6px;
+                                                    stroke-line-cap: round;
+                                                    stroke-line-join: round;
+                                                    fill: transparent;
+                                                }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: end;
+                                            SoftButton {
+                                                width: 90px;
+                                                text: "\u{200F}" + "بستن";
+                                                clicked => { root.dl-check-close(); }
+                                            }
+                                            SoftButton {
+                                                width: 170px;
+                                                text: "\u{200F}" + "افزودن به صف (" + root.check-ok + ")";
+                                                enabled: !root.check-busy && root.check-ok > 0;
+                                                clicked => { root.dl-add-checked(); }
                                             }
                                         }
                                     }
-                                    Text {
-                                        text: ph.name;
-                                        font-size: 11.5px;
-                                        color: Pal.text;
-                                        width: 110px;
-                                        horizontal-alignment: right;
-                                        vertical-alignment: center;
-                                        overflow: elide;
+                                }
+
+                                // ---- download settings (folder, kind folders, how the phones share work)
+                                Rectangle {
+                                    height: root.dl-cfg-open ? cfg-col.preferred-height : 0px;
+                                    clip: true;
+                                    opacity: root.dl-cfg-open ? 1.0 : 0.0;
+                                    animate height { duration: 240ms; easing: ease-in-out; }
+                                    animate opacity { duration: 200ms; }
+                                    cfg-col := VerticalLayout {
+                                        spacing: 8px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Segment {
+                                                text: "\u{200F}" + "هر گوشی یه فایل";
+                                                selected: root.dl-mode == 1;
+                                                clicked => { root.dl-mode-selected(1); }
+                                            }
+                                            Segment {
+                                                text: "\u{200F}" + "همه‌ی گوشی‌ها روی یه فایل";
+                                                selected: root.dl-mode == 0;
+                                                clicked => { root.dl-mode-selected(0); }
+                                            }
+                                        }
+                                        ToggleCard {
+                                            title: "دسته‌بندی خودکار";
+                                            desc: "فایل‌ها تو پوشه‌ی جدا می‌رن: فیلم، آهنگ، عکس، فایل و سایر";
+                                            on: root.dl-sort;
+                                            toggled(v) => { root.dl-sort-toggled(v); }
+                                        }
+                                        Rectangle {
+                                            height: 70px;
+                                            background: Pal.card;
+                                            border-width: 1px;
+                                            border-color: Pal.line;
+                                            border-radius: 22px;
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 16px;
+                                                spacing: 8px;
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    spacing: 6px;
+                                                    SoftButton {
+                                                        width: 100px;
+                                                        text: "\u{200F}" + "تغییر پوشه";
+                                                        clicked => { root.dl-pick-dir(); }
+                                                    }
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    SoftButton {
+                                                        width: 80px;
+                                                        text: "\u{200F}" + "پیش‌فرض";
+                                                        clicked => { root.dl-reset-dir(); }
+                                                    }
+                                                }
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    alignment: center;
+                                                    spacing: 2px;
+                                                    Text {
+                                                        text: "\u{200F}" + "پوشه‌ی دانلودها";
+                                                        font-size: 12px;
+                                                        color: Pal.mute;
+                                                        horizontal-alignment: right;
+                                                    }
+                                                    Text {
+                                                        text: root.dl-dir-text;
+                                                        font-size: 12.5px;
+                                                        font-weight: 700;
+                                                        color: Pal.text;
+                                                        overflow: elide;
+                                                        horizontal-alignment: right;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                                if root.dl-state == 3 || root.dl-state == 4 : Text {
-                                    text: "\u{200F}" + root.dl-error;
-                                    font-size: 12.5px;
-                                    color: Pal.err-text;
-                                    wrap: word-wrap;
-                                    horizontal-alignment: right;
-                                }
+
+                                // ---- filter by kind
                                 HorizontalLayout {
-                                    spacing: 10px;
+                                    spacing: 6px;
                                     alignment: end;
-                                    if root.dl-state == 1 : GhostButton {
-                                        width: 110px;
-                                        text: "\u{200F}" + "لغو";
-                                        clicked => { root.dl-cancel(); }
-                                    }
-                                    if root.dl-state == 2 : GhostButton {
-                                        width: 150px;
-                                        text: "\u{200F}" + "باز کردن پوشه";
-                                        clicked => { root.dl-open-folder(); }
+                                    padding-top: 4px;
+                                    Chip { text: "\u{200F}" + "سایر"; selected: root.dl-filter == 5; clicked => { root.dl-filter = 5; } }
+                                    Chip { text: "\u{200F}" + "فایل"; selected: root.dl-filter == 4; clicked => { root.dl-filter = 4; } }
+                                    Chip { text: "\u{200F}" + "عکس"; selected: root.dl-filter == 3; clicked => { root.dl-filter = 3; } }
+                                    Chip { text: "\u{200F}" + "آهنگ"; selected: root.dl-filter == 2; clicked => { root.dl-filter = 2; } }
+                                    Chip { text: "\u{200F}" + "فیلم"; selected: root.dl-filter == 1; clicked => { root.dl-filter = 1; } }
+                                    Chip { text: "\u{200F}" + "همه"; selected: root.dl-filter == 0; clicked => { root.dl-filter = 0; } }
+                                }
+
+                                if root.dl-items.length == 0 : Text {
+                                    text: "\u{200F}" + "هنوز دانلودی تو لیست نیست";
+                                    font-size: 13px;
+                                    color: Pal.dim;
+                                    horizontal-alignment: center;
+                                }
+
+                                // ---- the list
+                                for it[i] in root.dl-items : Rectangle {
+                                    property <bool> shown: root.dl-filter == 0 || (root.dl-filter == 5 ? it.category == 0 : it.category == root.dl-filter);
+                                    property <float> appear: 0;
+                                    height: self.shown ? 114px : 0px;
+                                    clip: true;
+                                    opacity: self.shown ? self.appear : 0.0;
+                                    animate height { duration: 220ms; easing: ease-in-out; }
+                                    animate opacity { duration: 220ms; }
+                                    animate appear { duration: 260ms; easing: ease-out; }
+                                    init => { self.appear = 1; }
+                                    Rectangle {
+                                        y: 0px;
+                                        height: 106px;
+                                        background: Pal.card;
+                                        border-width: 1px;
+                                        border-color: it.state == 3 ? Pal.err-line : Pal.line;
+                                        border-radius: 24px;
+                                        VerticalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 14px;
+                                            padding-top: 12px;
+                                            padding-bottom: 10px;
+                                            spacing: 8px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                height: 40px;
+                                                // actions (left)
+                                                HorizontalLayout {
+                                                    spacing: 2px;
+                                                    alignment: start;
+                                                    if it.state == 1 : IconBtn {
+                                                        icon: "M8 5 V19 M16 5 V19";
+                                                        clicked => { root.dl-pause(it.id); }
+                                                    }
+                                                    if it.state == 5 : IconBtn {
+                                                        icon: "M7 4.5 L19 12 L7 19.5 Z";
+                                                        clicked => { root.dl-resume(it.id); }
+                                                    }
+                                                    if it.state == 0 : IconBtn {
+                                                        icon: "M8 5 V19 M16 5 V19";
+                                                        clicked => { root.dl-pause(it.id); }
+                                                    }
+                                                    if it.state == 3 || it.state == 4 : IconBtn {
+                                                        icon: "M19 12 A7 7 0 1 1 15.5 5.9 M19 4 V9 H14";
+                                                        clicked => { root.dl-retry(it.id); }
+                                                    }
+                                                    if it.state == 2 : IconBtn {
+                                                        icon: "M3 7 H10 L12 9 H21 V19 H3 Z";
+                                                        clicked => { root.dl-open-folder(it.id); }
+                                                    }
+                                                    IconBtn {
+                                                        icon: "M5 7 H19 M9 7 V4 H15 V7 M7 7 L8 20 H16 L17 7";
+                                                        danger: true;
+                                                        clicked => { root.dl-remove(it.id, false); }
+                                                    }
+                                                    if it.state == 2 : IconBtn {
+                                                        icon: "M6 6 L18 18 M18 6 L6 18";
+                                                        danger: true;
+                                                        clicked => { root.dl-remove(it.id, true); }
+                                                    }
+                                                }
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    alignment: center;
+                                                    spacing: 1px;
+                                                    Text {
+                                                        text: it.name;
+                                                        font-size: 13.5px;
+                                                        font-weight: 700;
+                                                        color: Pal.text;
+                                                        overflow: elide;
+                                                        horizontal-alignment: right;
+                                                    }
+                                                    Text {
+                                                        text: "\u{200F}" + it.detail;
+                                                        font-size: 11.5px;
+                                                        color: it.state == 3 ? Pal.err-text : Pal.mute;
+                                                        overflow: elide;
+                                                        horizontal-alignment: right;
+                                                    }
+                                                }
+                                                CatIcon { category: it.category; }
+                                            }
+                                            Rectangle {
+                                                height: 8px;
+                                                border-radius: 4px;
+                                                background: Pal.soft;
+                                                Rectangle {
+                                                    x: 0px;
+                                                    width: parent.width * Math.min(1.0, Math.max(0.0, it.progress));
+                                                    height: parent.height;
+                                                    border-radius: 4px;
+                                                    background: it.state == 3 ? Pal.err-text : (it.state == 5 || it.state == 0 ? Pal.dot-off : Pal.acc);
+                                                    animate width { duration: 400ms; easing: ease-out; }
+                                                    animate background { duration: 250ms; }
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                Text {
+                                                    text: it.size;
+                                                    font-size: 12px;
+                                                    color: Pal.mute;
+                                                    vertical-alignment: center;
+                                                }
+                                                Rectangle { horizontal-stretch: 1; }
+                                                Text {
+                                                    text: it.state == 2 ? "\u{200F}" + "تموم شد" : it.speed;
+                                                    font-size: 12.5px;
+                                                    font-weight: 700;
+                                                    color: Pal.lo;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2166,6 +2505,7 @@ export component MainWindow inherits Window {
                                     height: 30px;
                                     border-radius: 15px;
                                     background: m1.has-hover ? Pal.soft-hi : Pal.soft;
+                                    animate background { duration: 150ms; }
                                     Text {
                                         text: "−";
                                         color: Pal.lo;
@@ -2193,6 +2533,7 @@ export component MainWindow inherits Window {
                                     height: 30px;
                                     border-radius: 15px;
                                     background: m2.has-hover ? Pal.soft-hi : Pal.soft;
+                                    animate background { duration: 150ms; }
                                     Text {
                                         text: "+";
                                         color: Pal.lo;
