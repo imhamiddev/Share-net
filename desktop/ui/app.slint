@@ -58,7 +58,8 @@ component GhostButton inherits Rectangle {
     border-radius: 25px;
     border-width: 1px;
     border-color: Pal.line;
-    background: ta.has-hover ? Pal.soft : Pal.card;
+    background: ta.pressed ? Pal.soft-hi : (ta.has-hover ? Pal.soft : Pal.card);
+    animate background { duration: 150ms; }
     ta := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
@@ -81,7 +82,9 @@ component SoftButton inherits Rectangle {
     width: 96px;
     border-radius: 17px;
     background: ta.has-hover ? Pal.soft-hi : Pal.soft;
-    opacity: root.enabled ? 1.0 : 0.55;
+    animate background { duration: 150ms; }
+    opacity: !root.enabled ? 0.55 : (ta.pressed ? 0.8 : 1.0);
+    animate opacity { duration: 120ms; }
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
@@ -110,11 +113,14 @@ component Chip inherits Rectangle {
     height: 28px;
     border-radius: 20px;
     background: root.selected ? Pal.acc : ((ta.has-hover && root.enabled) ? Pal.soft-hi : Pal.soft);
-    opacity: (root.enabled || root.selected) ? 1.0 : 0.6;
+    opacity: (root.enabled || root.selected) ? (ta.pressed ? 0.8 : 1.0) : 0.6;
+    animate background { duration: 170ms; }
+    animate opacity { duration: 120ms; }
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
         Text {
+            animate color { duration: 170ms; }
             text: root.text;
             color: root.selected ? Pal.on-acc : Pal.lo;
             font-size: 12px;
@@ -162,6 +168,10 @@ component ToggleCard inherits Rectangle {
     border-width: 1px;
     border-color: Pal.line;
     border-radius: 24px;
+    property <float> appear: 0;
+    opacity: self.appear;
+    animate appear { duration: 260ms; easing: ease-out; }
+    init => { self.appear = 1; }
     HorizontalLayout {
         padding-left: 14px;
         padding-right: 14px;
@@ -549,6 +559,7 @@ component NavItem inherits Rectangle {
                 viewbox-height: 24;
                 commands: root.icon;
                 stroke: root.active ? Pal.acc : Pal.mute;
+                animate stroke { duration: 160ms; }
                 stroke-width: 1.9px;
                 stroke-line-cap: round;
                 stroke-line-join: round;
@@ -560,6 +571,7 @@ component NavItem inherits Rectangle {
             font-size: 11px;
             font-weight: 700;
             color: root.active ? Pal.lo : Pal.mute;
+            animate color { duration: 160ms; }
             horizontal-alignment: center;
         }
     }
@@ -1078,6 +1090,7 @@ export component MainWindow inherits Window {
                         height: 40px;
                         border-radius: 20px;
                         background: sw.has-hover ? Pal.soft : transparent;
+                        animate background { duration: 150ms; }
                         Path {
                             width: 22px;
                             height: 22px;
@@ -1116,6 +1129,10 @@ export component MainWindow inherits Window {
             if root.update-visible : VerticalLayout {
                 padding-top: 14px;
                 Rectangle {
+                    property <float> appear: 0;
+                    opacity: self.appear;
+                    animate appear { duration: 260ms; easing: ease-out; }
+                    init => { self.appear = 1; }
                     height: 50px;
                     clip: true;
                     background: Pal.card;
@@ -1162,6 +1179,10 @@ export component MainWindow inherits Window {
             if root.phone-outdated : VerticalLayout {
                 padding-top: 12px;
                 Rectangle {
+                    property <float> appear: 0;
+                    opacity: self.appear;
+                    animate appear { duration: 260ms; easing: ease-out; }
+                    init => { self.appear = 1; }
                     height: 54px;
                     background: Pal.card;
                     border-width: 1px;
@@ -1198,6 +1219,10 @@ export component MainWindow inherits Window {
             if root.kill-active : VerticalLayout {
                 padding-top: 12px;
                 Rectangle {
+                    property <float> appear: 0;
+                    opacity: self.appear;
+                    animate appear { duration: 260ms; easing: ease-out; }
+                    init => { self.appear = 1; }
                     height: 54px;
                     background: Pal.err-bg;
                     border-width: 1px;
@@ -2391,6 +2416,7 @@ export component MainWindow inherits Window {
                                     height: 30px;
                                     border-radius: 15px;
                                     background: m1.has-hover ? Pal.soft-hi : Pal.soft;
+                                    animate background { duration: 150ms; }
                                     Text {
                                         text: "−";
                                         color: Pal.lo;
@@ -2418,6 +2444,7 @@ export component MainWindow inherits Window {
                                     height: 30px;
                                     border-radius: 15px;
                                     background: m2.has-hover ? Pal.soft-hi : Pal.soft;
+                                    animate background { duration: 150ms; }
                                     Text {
                                         text: "+";
                                         color: Pal.lo;
