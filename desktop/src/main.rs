@@ -10,6 +10,7 @@ mod dl;
 mod phones;
 mod pool;
 mod procmap;
+mod geo;
 mod tray;
 mod tz;
 mod tzmap;
@@ -528,32 +529,63 @@ fn fetch_country_via_proxy() -> Option<(String, String)> {
     Some((c, if cc.len() == 2 { cc } else { String::new() }))
 }
 
-/// IANA time zone (like "Europe/Berlin") of the IP the internet sees us as.
-fn fetch_timezone_via_proxy() -> Option<String> {
-    let body = proxy_http_get("ip-api.com", "/json/?fields=timezone")?;
+/// (IANA time zone like "Europe/Berlin", lower-case country code) of the IP the internet sees us as.
+fn fetch_geo_via_proxy() -> Option<(String, String)> {
+    let body = proxy_http_get("ip-api.com", "/json/?fields=timezone,countryCode")?;
     let v: serde_json::Value = serde_json::from_str(&body).ok()?;
-    tz::clean_iana(v.get("timezone")?.as_str()?)
+    let tzn = tz::clean_iana(v.get("timezone")?.as_str()?)?;
+    let cc: String = v
+        .get("countryCode")?
+        .as_str()?
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .take(2)
+        .collect::<String>()
+        .to_lowercase();
+    (cc.len() == 2).then_some((tzn, cc))
 }
 
-/// With "follow the phone's country" on: put the PC in the time zone of the phone's IP.
-fn tz_apply(st: &AppState) -> Result<String, String> {
-    if !st.settings.lock().unwrap().sync_tz {
-        return Err(String::new());
+/// The country code the PC is currently lined up with (for the "clean browser" button).
+static GEO_CC: Mutex<String> = Mutex::new(String::new());
+
+/// "Same country as the IP" mode on: close the leaks (IPv6, DNS), then line the PC up with the
+/// country of the phone's IP. Returns what could not be done (empty = all fine or mode off).
+fn geo_apply(st: &AppState) -> Vec<String> {
+    if !st.settings.lock().unwrap().geo_mode {
+        return Vec::new();
     }
-    let iana = fetch_timezone_via_proxy().ok_or("منطقه‌ی زمانی آیپی پیدا نشد")?;
-    let mut g = st.settings.lock().unwrap();
-    let r = tz::apply(&mut g, &iana);
-    settings::save(&g); // the original zone is written down even if the change failed half way
-    r
-}
-
-/// Give the PC its own time zone back (no-op when we never changed it).
-fn tz_restore(st: &AppState) {
-    let mut g = st.settings.lock().unwrap();
-    if !g.tz_orig.is_empty() {
-        tz::restore(&mut g);
+    let mut notes = Vec::new();
+    {
+        // leaks first: they do not need the internet and must never wait for the lookup below
+        let mut g = st.settings.lock().unwrap();
+        g.geo_active = true;
+        geo::protect(&mut g);
         settings::save(&g);
     }
+    let Some((iana, cc)) = fetch_geo_via_proxy() else {
+        notes.push("کشور آیپی پیدا نشد؛ فقط جلوی نشتی‌ها گرفته شد".to_string());
+        return notes;
+    };
+    *GEO_CC.lock().unwrap() = cc.clone();
+    let mut g = st.settings.lock().unwrap();
+    if let Err(e) = tz::apply(&mut g, &iana) {
+        notes.push(e);
+    }
+    notes.extend(geo::align(&mut g, &cc));
+    settings::save(&g); // what was changed is written down even if a step failed half way
+    notes
+}
+
+/// Undo everything the mode changed (no-op when it changed nothing).
+fn geo_restore(st: &AppState) {
+    let mut g = st.settings.lock().unwrap();
+    if geo::dirty(&g) {
+        tz::restore(&mut g);
+        geo::restore(&mut g);
+        g.geo_active = false;
+        settings::save(&g);
+    }
+    GEO_CC.lock().unwrap().clear();
 }
 
 /// Decode a PNG into RGBA pixels.
@@ -1007,9 +1039,7 @@ fn connect_pool(st: &AppState, cfg: &Settings, set: Vec<Dev>) -> Result<ConnectI
         Some((n, c)) => (Some(n), Some(c)),
         None => (None, None),
     };
-    if ip.is_some() {
-        let _ = tz_apply(st);
-    }
+    let _ = geo_apply(st);
     usage::new_session();
     Ok(ConnectInfo {
         phone_outdated,
@@ -1072,7 +1102,10 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
     kill_tunnel(st);
     st.expected.store(false, Ordering::SeqCst);
 
-    let cfg = st.settings.lock().unwrap().clone();
+    let mut cfg = st.settings.lock().unwrap().clone();
+    if cfg.geo_mode {
+        cfg.split_mode = 0; // a program that bypasses the phone would show the real country
+    }
     if cfg.cap_mb > 0 && cfg.used_bytes >= cfg.cap_mb * 1_048_576 {
         return Err("سقف حجم تموم شده؛ از «تنظیمات» مصرف رو صفر کن یا سقف رو بیشتر کن".into());
     }
@@ -1177,9 +1210,7 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
         Some((n, c)) => (Some(n), Some(c)),
         None => (None, None),
     };
-    if ip.is_some() {
-        let _ = tz_apply(st);
-    }
+    let _ = geo_apply(st);
     usage::new_session();
     Ok(ConnectInfo {
         phone_outdated,
@@ -1223,7 +1254,7 @@ fn full_disconnect(st: &AppState) {
     if st.killed.swap(false, Ordering::SeqCst) {
         winfw::killswitch_off();
     }
-    tz_restore(st);
+    geo_restore(st);
 }
 
 /// Is the app running with administrator rights? (`fltmc` only works for admins.)
@@ -1834,7 +1865,7 @@ fn sync_settings_ui(ui: &MainWindow, s: &Settings) {
         if s.dl_dir.trim().is_empty() { "پوشه‌ی Downloads (پیش‌فرض)".to_string() } else { s.dl_dir.clone() }.into(),
     );
     ui.set_app_monitor(s.app_monitor);
-    ui.set_sync_tz(s.sync_tz);
+    ui.set_geo_mode(s.geo_mode);
     ui.set_split_on(s.split_mode == 1 || s.split_mode == 2);
     ui.set_split_mode(s.split_pref as i32);
     ui.set_split_desc(settings::split_mode_desc(if s.split_mode == 0 { 0 } else { s.split_pref }).into());
@@ -2758,9 +2789,11 @@ fn main() {
 
     let admin = is_admin();
     let mut cfg = settings::load();
-    // the app was killed while the time zone was switched: put the real one back
-    if !cfg.tz_orig.is_empty() {
+    // the app was killed while the country mode was on: put everything back
+    if geo::dirty(&cfg) {
         tz::restore(&mut cfg);
+        geo::restore(&mut cfg);
+        cfg.geo_active = false;
         settings::save(&cfg);
     }
     let killed_at_start = admin && winfw::killswitch_active();
@@ -3443,33 +3476,45 @@ fn main() {
             sync_settings_ui(&weak.unwrap(), &snap);
         }
     });
-    ui.on_sync_tz_toggled({
+    ui.on_geo_mode_toggled({
         let weak = ui.as_weak();
         let sh = sh.clone();
         move |v| {
-            let snap = update_settings(&sh, |s| s.sync_tz = v);
+            let snap = update_settings(&sh, |s| s.geo_mode = v);
             sync_settings_ui(&weak.unwrap(), &snap);
-            // already connected: apply (or undo) right now instead of at the next connection
             if weak.unwrap().get_connected() {
+                // already connected: apply (or undo) right now instead of at the next connection
                 let weak = weak.clone();
                 let sh = sh.clone();
                 std::thread::spawn(move || {
                     let msg = if v {
-                        match tz_apply(&sh.st) {
-                            Ok(_) => None,
-                            Err(e) if e.is_empty() => None,
-                            Err(e) => Some(e),
-                        }
+                        let mut n = geo_apply(&sh.st);
+                        n.push("مرورگرهای بازشده رو یه بار ببند و دوباره باز کن".to_string());
+                        n.push("ساعت و فرمت‌ها از اتصال بعدی برنامه‌ها اعمال می‌شن".to_string());
+                        n.truncate(2);
+                        n.join(" — ")
                     } else {
-                        tz_restore(&sh.st);
-                        None
+                        geo_restore(&sh.st);
+                        String::new()
                     };
-                    if let Some(m) = msg {
-                        let _ = weak.upgrade_in_event_loop(move |ui| show_msg(&ui, &m, false));
+                    if !msg.is_empty() {
+                        let _ = weak.upgrade_in_event_loop(move |ui| show_msg(&ui, &msg, true));
                     }
                 });
             } else if v && !sh.admin {
-                show_msg(&weak.unwrap(), "برای تغییر منطقه‌ی زمانی، برنامه باید با Admin اجرا بشه", true);
+                show_msg(&weak.unwrap(), "برای این حالت، برنامه باید با Admin اجرا بشه", true);
+            }
+        }
+    });
+    ui.on_open_clean_browser({
+        let weak = ui.as_weak();
+        move || {
+            let cc = GEO_CC.lock().unwrap().clone();
+            let ui = weak.unwrap();
+            if cc.is_empty() {
+                show_msg(&ui, "اول وصل شو و «حالت کشور آیپی» رو روشن کن", true);
+            } else if let Err(e) = geo::open_clean_browser(&cc) {
+                show_msg(&ui, &e, false);
             }
         }
     });

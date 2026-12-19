@@ -1159,8 +1159,9 @@ export component MainWindow inherits Window {
     callback diag-install();
     callback kill-toggled(bool);
     callback udp-toggled(bool);
-    in-out property <bool> sync-tz: false;
-    callback sync-tz-toggled(bool);
+    in-out property <bool> geo-mode: false;
+    callback geo-mode-toggled(bool);
+    callback open-clean-browser();
     callback cap-prev();
     callback cap-next();
     callback usage-reset();
@@ -2483,10 +2484,40 @@ export component MainWindow inherits Window {
                         toggled(v) => { root.sticky-toggled(v); }
                     }
                     ToggleCard {
-                        title: "ساعت و تاریخ مطابق کشور آیپی";
-                        desc: "وقتی وصلی، منطقه‌ی زمانی PC به کشوری که آیپی گوشی توش هست تغییر می‌کنه (مرورگر و برنامه‌ها همون ساعت رو می‌بینن). با قطع اتصال برمی‌گرده. نیاز به Admin داره";
-                        on: root.sync-tz;
-                        toggled(v) => { root.sync-tz-toggled(v); }
+                        title: "حالت کشور آیپی (ضد نشتی)";
+                        desc: "وقتی وصلی: ساعت/منطقه‌ی زمانی، زبان مرورگر، فرمت‌های ویندوز و موقعیت مکانی با کشور آیپی گوشی هماهنگ می‌شن؛ IPv6، نشتی DNS و WebRTC بسته می‌شن؛ همه‌ی برنامه‌ها از گوشی می‌رن. با قطع اتصال همه‌چیز برمی‌گرده. نیاز به Admin دارد";
+                        on: root.geo-mode;
+                        toggled(v) => { root.geo-mode-toggled(v); }
+                    }
+                    if root.geo-mode : Rectangle {
+                        height: 56px;
+                        background: Pal.card;
+                        border-width: 1px;
+                        border-color: Pal.line;
+                        border-radius: 22px;
+                        HorizontalLayout {
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            spacing: 10px;
+                            alignment: space-between;
+                            VerticalLayout {
+                                alignment: center;
+                                SoftButton {
+                                    width: 130px;
+                                    text: "\u{200F}" + "مرورگر تمیز";
+                                    enabled: root.connected;
+                                    clicked => { root.open-clean-browser(); }
+                                }
+                            }
+                            Text {
+                                text: "\u{200F}" + "مرورگر با پروفایل خالی (بدون کوکی و ورود قبلی)";
+                                font-size: 12px;
+                                color: Pal.mute;
+                                horizontal-alignment: right;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
                     ToggleCard {
                         title: "پشتیبانی UDP";

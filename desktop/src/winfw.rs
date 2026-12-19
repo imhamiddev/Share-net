@@ -6,6 +6,7 @@ use std::process::{Command, Stdio};
 
 const KILL_RULE: &str = "ShareNet KillSwitch";
 const APP_RULE: &str = "ShareNet AppBlock";
+const V6_RULE: &str = "ShareNet NoIPv6";
 
 /// Run `netsh advfirewall firewall <args>`; `true` when it exited with 0.
 #[cfg(windows)]
@@ -58,4 +59,17 @@ pub fn block_apps(paths: &[String]) -> usize {
 
 pub fn unblock_apps() -> bool {
     netsh(&format!("delete rule name=\"{APP_RULE}\""))
+}
+
+/// Block IPv6 to the internet (global unicast 2000::/3): the phone carries IPv4 only, so IPv6
+/// would go out of the PC's own connection and show the real country.
+pub fn ipv6_block_on() -> bool {
+    ipv6_block_off();
+    netsh(&format!(
+        "add rule name=\"{V6_RULE}\" dir=out action=block remoteip=2000::/3 enable=yes profile=any"
+    ))
+}
+
+pub fn ipv6_block_off() -> bool {
+    netsh(&format!("delete rule name=\"{V6_RULE}\""))
 }

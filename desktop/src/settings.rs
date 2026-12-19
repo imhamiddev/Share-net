@@ -31,8 +31,16 @@ pub struct Settings {
     pub dl_sort: bool,
     /// 0 = all phones work on one file at a time, 1 = every phone takes a different file
     pub dl_mode: u8,
-    /// while connected, switch the PC's time zone to the zone of the country the IP is in
-    pub sync_tz: bool,
+    /// "same country as the IP" mode: time zone, language, region, WebRTC, DNS, IPv6, location
+    #[serde(alias = "sync_tz")]
+    pub geo_mode: bool,
+    /// the mode changed something on the PC that has not been undone yet
+    pub geo_active: bool,
+    /// registry entries the mode created ("V|key|name" or "K|key"), deleted again on restore
+    pub geo_regs: Vec<String>,
+    /// Windows region format and home location before the mode changed them ("" = untouched)
+    pub culture_orig: String,
+    pub geoid_orig: i64,
     /// Windows zone id to put back ("" = we have not changed anything)
     pub tz_orig: String,
     /// original `Start` of the automatic time zone service (-1 = unknown / not touched)
@@ -54,7 +62,11 @@ impl Default for Settings {
             dl_dir: String::new(),
             dl_sort: false,
             dl_mode: 0,
-            sync_tz: false,
+            geo_mode: false,
+            geo_active: false,
+            geo_regs: Vec::new(),
+            culture_orig: String::new(),
+            geoid_orig: -1,
             tz_orig: String::new(),
             tz_auto_orig: -1,
         }
