@@ -3506,6 +3506,29 @@ fn main() {
             }
         }
     });
+    ui.on_leak_test({
+        let weak = ui.as_weak();
+        move || {
+            let ui = weak.unwrap();
+            if !ui.get_connected() {
+                show_msg(&ui, "اول وصل شو", true);
+                return;
+            }
+            show_msg(&ui, "در حال تست…", true);
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let msg = match fetch_geo_via_proxy() {
+                    None => "کشور آیپی پیدا نشد".to_string(),
+                    Some((iana, cc)) => {
+                        let mut l = vec![format!("آیپی: {}", cc.to_uppercase())];
+                        l.extend(geo::check(&cc, &iana));
+                        l.join("\n")
+                    }
+                };
+                let _ = weak.upgrade_in_event_loop(move |ui| show_msg(&ui, &msg, true));
+            });
+        }
+    });
     ui.on_open_clean_browser({
         let weak = ui.as_weak();
         move || {

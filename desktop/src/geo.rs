@@ -191,6 +191,32 @@ pub fn dirty(cfg: &Settings) -> bool {
     cfg.geo_active || !cfg.geo_regs.is_empty() || !cfg.culture_orig.is_empty() || !cfg.tz_orig.is_empty()
 }
 
+/// Self-check of what a site can read from this PC, against the country `cc`.
+/// Every line starts with ✓ (matches) or ✗ (would show the real country).
+pub fn check(cc: &str, iana: &str) -> Vec<String> {
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let mut out = Vec::new();
+    let mark = |ok: bool, t: &str| format!("{} {t}", if ok { "✓" } else { "✗" });
+
+    let want = crate::tz::windows_id(iana);
+    let now = crate::tz::current();
+    out.push(mark(want.is_some() && want == now.as_deref(), "منطقه‌ی زمانی ویندوز"));
+
+    // IPv6 must not reach the internet outside the tunnel
+    let v6: SocketAddr = "[2606:4700:4700::1111]:443".parse().unwrap();
+    out.push(mark(TcpStream::connect_timeout(&v6, Duration::from_secs(3)).is_err(), "IPv6 بسته است"));
+
+    let policies = CHROMIUM.iter().any(|(_, k)| key_exists(&format!(r"{k}\ForcedLanguages")));
+    out.push(mark(policies, "زبان و WebRTC مرورگر (Chrome/Edge/Brave)"));
+
+    if let Some(loc) = locale_for(cc) {
+        let ok = ps("(Get-Culture).Name").map(|t| t.trim() == loc).unwrap_or(false);
+        out.push(mark(ok, "فرمت منطقه‌ای ویندوز"));
+    }
+    out
+}
+
 /// Start a browser with an empty profile (no old cookies, cache or logins from the real country),
 /// private mode, the language of the country and no WebRTC address leak.
 pub fn open_clean_browser(cc: &str) -> Result<(), String> {
