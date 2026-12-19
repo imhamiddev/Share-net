@@ -1159,6 +1159,8 @@ export component MainWindow inherits Window {
     callback diag-install();
     callback kill-toggled(bool);
     callback udp-toggled(bool);
+    in-out property <bool> sync-tz: false;
+    callback sync-tz-toggled(bool);
     callback cap-prev();
     callback cap-next();
     callback usage-reset();
@@ -2479,6 +2481,12 @@ export component MainWindow inherits Window {
                         desc: "با چند گوشی: هر سایت همیشه از یه گوشی بره (برای ورود به حساب‌ها بهتره)؛ خاموشش کنی سرعت بیشتر پخش می‌شه";
                         on: root.pool-sticky;
                         toggled(v) => { root.sticky-toggled(v); }
+                    }
+                    ToggleCard {
+                        title: "ساعت و تاریخ مطابق کشور آیپی";
+                        desc: "وقتی وصلی، منطقه‌ی زمانی PC به کشوری که آیپی گوشی توش هست تغییر می‌کنه (مرورگر و برنامه‌ها همون ساعت رو می‌بینن). با قطع اتصال برمی‌گرده. نیاز به Admin داره";
+                        on: root.sync-tz;
+                        toggled(v) => { root.sync-tz-toggled(v); }
                     }
                     ToggleCard {
                         title: "پشتیبانی UDP";

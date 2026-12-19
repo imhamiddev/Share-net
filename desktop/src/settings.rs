@@ -31,6 +31,12 @@ pub struct Settings {
     pub dl_sort: bool,
     /// 0 = all phones work on one file at a time, 1 = every phone takes a different file
     pub dl_mode: u8,
+    /// while connected, switch the PC's time zone to the zone of the country the IP is in
+    pub sync_tz: bool,
+    /// Windows zone id to put back ("" = we have not changed anything)
+    pub tz_orig: String,
+    /// original `Start` of the automatic time zone service (-1 = unknown / not touched)
+    pub tz_auto_orig: i64,
 }
 
 impl Default for Settings {
@@ -48,6 +54,9 @@ impl Default for Settings {
             dl_dir: String::new(),
             dl_sort: false,
             dl_mode: 0,
+            sync_tz: false,
+            tz_orig: String::new(),
+            tz_auto_orig: -1,
         }
     }
 }

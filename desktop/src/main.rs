@@ -11,6 +11,8 @@ mod phones;
 mod pool;
 mod procmap;
 mod tray;
+mod tz;
+mod tzmap;
 mod usage;
 mod winfw;
 
@@ -526,6 +528,34 @@ fn fetch_country_via_proxy() -> Option<(String, String)> {
     Some((c, if cc.len() == 2 { cc } else { String::new() }))
 }
 
+/// IANA time zone (like "Europe/Berlin") of the IP the internet sees us as.
+fn fetch_timezone_via_proxy() -> Option<String> {
+    let body = proxy_http_get("ip-api.com", "/json/?fields=timezone")?;
+    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+    tz::clean_iana(v.get("timezone")?.as_str()?)
+}
+
+/// With "follow the phone's country" on: put the PC in the time zone of the phone's IP.
+fn tz_apply(st: &AppState) -> Result<String, String> {
+    if !st.settings.lock().unwrap().sync_tz {
+        return Err(String::new());
+    }
+    let iana = fetch_timezone_via_proxy().ok_or("منطقه‌ی زمانی آیپی پیدا نشد")?;
+    let mut g = st.settings.lock().unwrap();
+    let r = tz::apply(&mut g, &iana);
+    settings::save(&g); // the original zone is written down even if the change failed half way
+    r
+}
+
+/// Give the PC its own time zone back (no-op when we never changed it).
+fn tz_restore(st: &AppState) {
+    let mut g = st.settings.lock().unwrap();
+    if !g.tz_orig.is_empty() {
+        tz::restore(&mut g);
+        settings::save(&g);
+    }
+}
+
 /// Decode a PNG into RGBA pixels.
 fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -977,6 +1007,9 @@ fn connect_pool(st: &AppState, cfg: &Settings, set: Vec<Dev>) -> Result<ConnectI
         Some((n, c)) => (Some(n), Some(c)),
         None => (None, None),
     };
+    if ip.is_some() {
+        let _ = tz_apply(st);
+    }
     usage::new_session();
     Ok(ConnectInfo {
         phone_outdated,
@@ -1144,6 +1177,9 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
         Some((n, c)) => (Some(n), Some(c)),
         None => (None, None),
     };
+    if ip.is_some() {
+        let _ = tz_apply(st);
+    }
     usage::new_session();
     Ok(ConnectInfo {
         phone_outdated,
@@ -1187,6 +1223,7 @@ fn full_disconnect(st: &AppState) {
     if st.killed.swap(false, Ordering::SeqCst) {
         winfw::killswitch_off();
     }
+    tz_restore(st);
 }
 
 /// Is the app running with administrator rights? (`fltmc` only works for admins.)
@@ -1797,6 +1834,7 @@ fn sync_settings_ui(ui: &MainWindow, s: &Settings) {
         if s.dl_dir.trim().is_empty() { "پوشه‌ی Downloads (پیش‌فرض)".to_string() } else { s.dl_dir.clone() }.into(),
     );
     ui.set_app_monitor(s.app_monitor);
+    ui.set_sync_tz(s.sync_tz);
     ui.set_split_on(s.split_mode == 1 || s.split_mode == 2);
     ui.set_split_mode(s.split_pref as i32);
     ui.set_split_desc(settings::split_mode_desc(if s.split_mode == 0 { 0 } else { s.split_pref }).into());
@@ -2719,7 +2757,12 @@ fn main() {
     cleanup_stale();
 
     let admin = is_admin();
-    let cfg = settings::load();
+    let mut cfg = settings::load();
+    // the app was killed while the time zone was switched: put the real one back
+    if !cfg.tz_orig.is_empty() {
+        tz::restore(&mut cfg);
+        settings::save(&cfg);
+    }
     let killed_at_start = admin && winfw::killswitch_active();
 
     let sh = Arc::new(Shared {
@@ -3398,6 +3441,36 @@ fn main() {
         move |v| {
             let snap = update_settings(&sh, |s| s.kill_switch = v);
             sync_settings_ui(&weak.unwrap(), &snap);
+        }
+    });
+    ui.on_sync_tz_toggled({
+        let weak = ui.as_weak();
+        let sh = sh.clone();
+        move |v| {
+            let snap = update_settings(&sh, |s| s.sync_tz = v);
+            sync_settings_ui(&weak.unwrap(), &snap);
+            // already connected: apply (or undo) right now instead of at the next connection
+            if weak.unwrap().get_connected() {
+                let weak = weak.clone();
+                let sh = sh.clone();
+                std::thread::spawn(move || {
+                    let msg = if v {
+                        match tz_apply(&sh.st) {
+                            Ok(_) => None,
+                            Err(e) if e.is_empty() => None,
+                            Err(e) => Some(e),
+                        }
+                    } else {
+                        tz_restore(&sh.st);
+                        None
+                    };
+                    if let Some(m) = msg {
+                        let _ = weak.upgrade_in_event_loop(move |ui| show_msg(&ui, &m, false));
+                    }
+                });
+            } else if v && !sh.admin {
+                show_msg(&weak.unwrap(), "برای تغییر منطقه‌ی زمانی، برنامه باید با Admin اجرا بشه", true);
+            }
         }
     });
     ui.on_udp_toggled({
