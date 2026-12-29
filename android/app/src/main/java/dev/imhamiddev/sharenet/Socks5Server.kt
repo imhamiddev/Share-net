@@ -7,10 +7,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.ServerSocket
 import java.net.Socket
 import java.nio.ByteBuffer
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -24,15 +22,18 @@ class Socks5Server(private val port: Int) {
 
     private companion object {
         const val HANDSHAKE_TIMEOUT_MS = 15_000
-        const val MAX_OPEN_SOCKETS = 4096
+        const val MAX_CLIENTS = 192
     }
 
-    private val pool = Executors.newCachedThreadPool()
-    @Volatile private var server: ServerSocket? = null
+    private val listener = LoopbackServer(MAX_CLIENTS, ::handle)
+    internal val localPort get() = listener.port
+    private val upstream = workers(MAX_CLIENTS)
+    private val remotes = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
 
-    /** Every socket we opened (clients and remote ends), so stop() can close them all. */
-    private val open: MutableSet<Socket> =
-        java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<Socket, Boolean>())
+    @Volatile private var lastClient = System.nanoTime()
+
+    // The desktop regularly checks the proxy, even if it has no traffic.
+    fun recentlyUsed() = System.nanoTime() - lastClient < 60_000_000_000L
 
     val activeConnections = AtomicInteger(0)
     val totalConnections = AtomicLong(0)
@@ -43,36 +44,12 @@ class Socks5Server(private val port: Int) {
     val udpFlows = AtomicInteger(0)
     private val startedAt = System.currentTimeMillis()
 
-    fun start() {
-        val s = ServerSocket()
-        s.reuseAddress = true
-        s.bind(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port))
-        server = s
-        pool.execute {
-            while (!s.isClosed) {
-                try {
-                    val c = s.accept()
-                    if (open.size >= MAX_OPEN_SOCKETS) {
-                        // far more than any real use: refuse instead of running out of threads / fds
-                        try { c.close() } catch (_: IOException) {}
-                        continue
-                    }
-                    open.add(c)
-                    pool.execute { handle(c) }
-                } catch (e: IOException) {
-                    break
-                }
-            }
-        }
-    }
+    fun start() = listener.start(port)
 
     fun stop() {
-        try { server?.close() } catch (_: IOException) {}
-        pool.shutdownNow()
-        for (c in open.toList()) {
-            try { c.close() } catch (_: IOException) {}
-        }
-        open.clear()
+        listener.stop()
+        upstream.shutdownNow()
+        remotes.forEach { try { it.close() } catch (_: IOException) {} }
     }
 
     private fun reply(out: OutputStream, code: Int) {
@@ -108,13 +85,19 @@ class Socks5Server(private val port: Int) {
 
             if (input.readUnsignedByte() != 5) return
             val nMethods = input.readUnsignedByte()
-            input.readFully(ByteArray(nMethods))
+            val methods = ByteArray(nMethods)
+            input.readFully(methods)
+            if (0.toByte() !in methods) {
+                out.write(byteArrayOf(5, -1))
+                return
+            }
+            lastClient = System.nanoTime()
             out.write(byteArrayOf(5, 0))
             out.flush()
 
             if (input.readUnsignedByte() != 5) return
             val cmd = input.readUnsignedByte()
-            input.readUnsignedByte() // reserved
+            if (input.readUnsignedByte() != 0) { reply(out, 1); return }
             val host: String = when (input.readUnsignedByte()) {
                 1 -> {
                     val b = ByteArray(4); input.readFully(b)
@@ -122,6 +105,7 @@ class Socks5Server(private val port: Int) {
                 }
                 3 -> {
                     val len = input.readUnsignedByte()
+                    if (len == 0) { reply(out, 8); return }
                     val b = ByteArray(len); input.readFully(b)
                     String(b, Charsets.UTF_8)
                 }
@@ -135,13 +119,15 @@ class Socks5Server(private val port: Int) {
 
             if (cmd == 0x80) { sendStats(out); return }
             if (cmd != 1) { reply(out, 7); return }
+            if (dstPort == 0 || '\u0000' in host) { reply(out, 1); return }
             counted = true
             activeConnections.incrementAndGet()
             totalConnections.incrementAndGet()
 
             val r = Socket()
             remote = r
-            open.add(r)
+            remotes.add(r)
+            if (listener.stopped) return
             try {
                 r.tcpNoDelay = true
                 r.connect(InetSocketAddress(host, dstPort), 12_000)
@@ -154,22 +140,18 @@ class Socks5Server(private val port: Int) {
 
             val rIn = r.getInputStream()
             val rOut = r.getOutputStream()
-            val up = Thread {
+            val up = upstream.submit {
                 pipe(input, rOut, bytesUp)
                 try { r.shutdownOutput() } catch (_: IOException) {}
             }
-            up.isDaemon = true
-            up.start()
             pipe(rIn, out, bytesDown)
             try { client.shutdownOutput() } catch (_: IOException) {}
-            up.join(2_000)
+            up.get(2, java.util.concurrent.TimeUnit.SECONDS)
         } catch (_: Exception) {
             // connection dropped; nothing to do
         } finally {
             try { remote?.close() } catch (_: IOException) {}
-            try { client.close() } catch (_: IOException) {}
-            remote?.let { open.remove(it) }
-            open.remove(client)
+            remote?.let { remotes.remove(it) }
             if (counted) activeConnections.decrementAndGet()
         }
     }
@@ -181,7 +163,6 @@ class Socks5Server(private val port: Int) {
                 val n = src.read(buf)
                 if (n < 0) break
                 dst.write(buf, 0, n)
-                dst.flush()
                 counter.addAndGet(n.toLong())
             }
         } catch (_: IOException) {

@@ -15,45 +15,68 @@ use std::time::Duration;
 
 use crate::pool::Pool;
 
-const FLAG_KEEPALIVE: u8 = 0x01;
 const FLAG_DATA: u8 = 0x02;
 /// one UDP flow per association: every destination shares one socket on the phone (full cone)
 const CONN_ID: u16 = 1;
 
+const MAX_CLIENTS: usize = 256;
+type Clients = Arc<Mutex<std::collections::HashMap<SocketAddr, TcpStream>>>;
+
 pub struct Relay {
     stop: Arc<AtomicBool>,
+    addr: SocketAddr,
+    clients: Clients,
+    pool: Arc<Pool>,
+    listener: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Relay {
-    /// Listen on 127.0.0.1:`listen_port` and spread the connections over the phones of `pool`.
+    /// Block in accept instead of sleeping between connections. A local wake-up releases it on stop.
     pub fn start(listen_port: u16, pool: Arc<Pool>) -> io::Result<Relay> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, listen_port))?;
-        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let st = stop.clone();
-        std::thread::spawn(move || {
+        let clients = Clients::default();
+        let (st, sockets, phones) = (stop.clone(), clients.clone(), pool.clone());
+        let thread = std::thread::Builder::new().spawn(move || {
             while !st.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((c, _)) => {
-                        let st2 = st.clone();
-                        let pool2 = pool.clone();
-                        std::thread::spawn(move || {
-                            let _ = handle(c, pool2, st2);
-                        });
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(30))
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
+                let Ok((c, peer)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                };
+                if st.load(Ordering::SeqCst) { break; }
+                let Ok(control) = c.try_clone() else { continue };
+                {
+                    let mut active = sockets.lock().unwrap();
+                    if active.len() >= MAX_CLIENTS { continue; }
+                    active.insert(peer, control);
                 }
+                let (st, pool, active) = (st.clone(), phones.clone(), sockets.clone());
+                let worker = std::thread::Builder::new().spawn(move || {
+                    let _ = handle(c, pool, st);
+                    active.lock().unwrap().remove(&peer);
+                });
+                if worker.is_err() { sockets.lock().unwrap().remove(&peer); }
             }
-        });
-        Ok(Relay { stop })
+        })?;
+        Ok(Relay { stop, addr, clients, pool, listener: Mutex::new(Some(thread)) })
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        if self.stop.swap(true, Ordering::SeqCst) { return; }
+        let wake = TcpStream::connect_timeout(&self.addr, Duration::from_millis(500));
+        if wake.is_ok() {
+            if let Some(thread) = self.listener.lock().unwrap().take() { let _ = thread.join(); }
+        }
+        for client in self.clients.lock().unwrap().values() {
+            let _ = client.shutdown(Shutdown::Both);
+        }
+        for flow in self.pool.open_flows() { flow.kill(); }
     }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) { self.stop(); }
 }
 
 fn local(port: u16) -> SocketAddr {
@@ -69,6 +92,7 @@ fn read_addr(s: &mut impl Read, atyp: u8) -> io::Result<Vec<u8>> {
         3 => {
             let mut l = [0u8; 1];
             s.read_exact(&mut l)?;
+            if l[0] == 0 { return Err(io::ErrorKind::InvalidData.into()); }
             out.push(l[0]);
             l[0] as usize
         }
@@ -92,10 +116,12 @@ fn handle(mut c: TcpStream, pool: Arc<Pool>, stop: Arc<AtomicBool>) -> io::Resul
     }
     let mut methods = vec![0u8; h[1] as usize];
     c.read_exact(&mut methods)?;
+    if !methods.contains(&0) { return c.write_all(&[5, 0xff]); }
     c.write_all(&[5, 0])?;
 
     let mut head = [0u8; 4];
     c.read_exact(&mut head)?;
+    if head[0] != 5 || head[2] != 0 { return fail(&mut c); }
     let addr = read_addr(&mut c, head[3])?;
     match head[1] {
         1 => tcp_connect(c, &pool, head, &addr),
@@ -176,6 +202,7 @@ fn tcp_connect(mut c: TcpStream, pool: &Pool, head: [u8; 4], addr: &[u8]) -> io:
     p.write_all(addr)?;
     let mut rh = [0u8; 4];
     p.read_exact(&mut rh)?;
+    if rh[0] != 5 || rh[2] != 0 { return fail(&mut c); }
     let ra = read_addr(&mut p, rh[3])?;
     c.write_all(&rh)?;
     c.write_all(&ra)?;
@@ -261,6 +288,7 @@ fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Re
                     Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
                     Err(_) => break,
                 };
+                let Some(frame) = socks_to_frame(&buf[..n]) else { continue };
                 {
                     // the first sender owns this association; datagrams from any other local
                     // program are dropped (they must not steal the replies or inject traffic)
@@ -272,11 +300,7 @@ fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Re
                         _ => {}
                     }
                 }
-                if let Some(frame) = socks_to_frame(&buf[..n]) {
-                    if g.write_all(&frame).is_err() {
-                        break;
-                    }
-                }
+                if g.write_all(&frame).is_err() { break; }
             }
             alive.store(false, Ordering::SeqCst);
             let _ = g.shutdown(Shutdown::Both);
@@ -287,13 +311,14 @@ fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Re
     let t_down = {
         let (udp, mut g, alive, client) = (udp.try_clone()?, gwc.try_clone()?, alive.clone(), client.clone());
         std::thread::spawn(move || {
+            let mut p = Vec::new();
             loop {
                 let mut len = [0u8; 2];
                 if g.read_exact(&mut len).is_err() {
                     break;
                 }
                 let n = u16::from_be_bytes(len) as usize;
-                let mut p = vec![0u8; n];
+                p.resize(n, 0);
                 if g.read_exact(&mut p).is_err() {
                     break;
                 }
@@ -328,22 +353,20 @@ fn udp_associate(mut c: TcpStream, pool: &Pool, stop: Arc<AtomicBool>) -> io::Re
     Ok(())
 }
 
+fn valid_datagram(body: &[u8]) -> bool {
+    let len = match body.first() {
+        Some(1) => 4,
+        Some(4) => 16,
+        Some(3) if body.get(1).copied().unwrap_or(0) > 0 => 1 + body[1] as usize,
+        _ => return false,
+    };
+    body.len() >= 1 + len + 2 && body[1 + len..3 + len] != [0, 0]
+}
+
 /// SOCKS5 UDP datagram (RSV RSV FRAG ATYP ADDR PORT DATA) -> udpgw frame (LEN FLAGS CONNID ATYP ADDR PORT DATA).
 fn socks_to_frame(d: &[u8]) -> Option<Vec<u8>> {
-    if d.len() < 4 || d[2] != 0 {
-        return None; // fragmented datagrams are not supported
-    }
-    let alen = match d[3] {
-        1 => 4,
-        4 => 16,
-        3 => 1 + *d.get(4)? as usize,
-        _ => return None,
-    };
-    let body_start = 3; // ATYP onwards
-    let data_start = 4 + alen + 2;
-    if d.len() < data_start {
-        return None;
-    }
+    if !d.starts_with(&[0, 0, 0]) || !valid_datagram(&d[3..]) { return None; }
+    let body_start = 3;
     let payload = &d[body_start..];
     let len = 3 + payload.len();
     if len > u16::MAX as usize {
@@ -359,7 +382,7 @@ fn socks_to_frame(d: &[u8]) -> Option<Vec<u8>> {
 
 /// udpgw frame payload (FLAGS CONNID ATYP ADDR PORT DATA) -> SOCKS5 UDP datagram.
 fn frame_to_socks(p: &[u8]) -> Option<Vec<u8>> {
-    if p.len() < 4 || p[0] & FLAG_DATA == 0 || p[0] == FLAG_KEEPALIVE {
+    if p.len() < 4 || p[0] != FLAG_DATA || p[1..3] != CONN_ID.to_be_bytes() || !valid_datagram(&p[3..]) {
         return None;
     }
     let mut d = Vec::with_capacity(p.len() + 4);
@@ -434,6 +457,34 @@ mod tests {
         drop(l);
         let relay = Relay::start(port, pool.clone()).unwrap();
         (port, pool, carried, relay)
+    }
+
+    #[test]
+    fn rejects_missing_method_and_closes_idle_clients() {
+        let (port, _, _, relay) = start(1, false);
+        let mut bad = TcpStream::connect(local(port)).unwrap();
+        bad.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        bad.write_all(&[5, 1, 2]).unwrap();
+        let mut response = [0; 2];
+        bad.read_exact(&mut response).unwrap();
+        assert_eq!(response, [5, 255]);
+        let mut idle = TcpStream::connect(local(port)).unwrap();
+        idle.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        idle.write_all(&[5, 1, 0]).unwrap();
+        idle.read_exact(&mut response).unwrap();
+        relay.stop();
+        assert!(matches!(idle.read(&mut response), Ok(0) | Err(_)));
+        assert!(TcpListener::bind(local(port)).is_ok());
+    }
+
+    #[test]
+    fn udp_roundtrip_and_validation() {
+        let packet = [0, 0, 0, 1, 127, 0, 0, 1, 0, 53, 42];
+        let frame = socks_to_frame(&packet).unwrap();
+        assert_eq!(frame_to_socks(&frame[2..]).unwrap(), packet);
+        assert!(frame_to_socks(&frame[2..8]).is_none());
+        assert!(socks_to_frame(&[0, 0, 0, 3, 0, 0, 53]).is_none());
+        assert!(socks_to_frame(&packet[..9]).is_none());
     }
 
     #[test]

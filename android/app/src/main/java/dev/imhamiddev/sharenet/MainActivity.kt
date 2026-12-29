@@ -19,7 +19,9 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.transition.TransitionManager
 import android.view.Gravity
-import android.view.MotionEvent
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
+import android.animation.StateListAnimator
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
@@ -92,6 +94,8 @@ class MainActivity : Activity() {
     private var updating = false
     private var lastRunning: Boolean? = null
     private var lastGate: Boolean? = null
+    private var lastStatsAt = 0L
+    private var exempt = false
 
     // the public IP the computer will appear with (the phone's own IP), and its country
     private var ipText = ""
@@ -99,6 +103,8 @@ class MainActivity : Activity() {
     private var ipCc = ""
     private var ipFetchedAt = 0L
     private var ipBusy = false
+    private var ipSession: Socks5Server? = null
+    private lateinit var refreshBtn: View
 
     // live speed
     private var rateServer: Socks5Server? = null
@@ -178,14 +184,19 @@ class MainActivity : Activity() {
 
     /** Press feedback: shrinks a little on touch and springs back. Clicks still go through. */
     private fun pressable(v: View) {
-        v.setOnTouchListener { view, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN ->
-                    view.animate().scaleX(0.96f).scaleY(0.96f).setDuration(100).setInterpolator(DecelerateInterpolator()).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                    view.animate().scaleX(1f).scaleY(1f).setDuration(320).setInterpolator(OvershootInterpolator(2.6f)).start()
-            }
-            false
+        v.isFocusable = true
+        fun scale(target: Float) = ObjectAnimator.ofPropertyValuesHolder(
+            v, PropertyValuesHolder.ofFloat(View.SCALE_X, target), PropertyValuesHolder.ofFloat(View.SCALE_Y, target)
+        )
+        v.stateListAnimator = StateListAnimator().apply {
+            addState(intArrayOf(android.R.attr.state_pressed, android.R.attr.state_enabled), scale(0.96f).apply {
+                duration = 100
+                interpolator = DecelerateInterpolator()
+            })
+            addState(intArrayOf(), scale(1f).apply {
+                duration = 300
+                interpolator = OvershootInterpolator(2f)
+            })
         }
     }
 
@@ -355,11 +366,12 @@ class MainActivity : Activity() {
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
-        handleIntent(intent)
+        if (savedInstanceState == null) handleIntent(intent)
 
         UpdateChecker.check(this) { info ->
             runOnUiThread {
-                updateText.text = "نسخه ${info.version} اومده"
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                updateText.text = getString(R.string.update_available, info.version)
                 updateAction.setOnClickListener { startUpdate(info) }
                 setShown(updateCard, true)
             }
@@ -382,6 +394,8 @@ class MainActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
                 isClickable = true
+                isFocusable = true
+                contentDescription = names[i]
                 setPadding(dp(14), 0, dp(14), 0)
                 setOnClickListener { selectTab(i, true) }
                 addView(icon(icons[i], cMute, 22).apply { tag = "icon" })
@@ -403,6 +417,7 @@ class MainActivity : Activity() {
     private fun styleNav() {
         for ((i, item) in navItems.withIndex()) {
             val active = i == tab
+            item.isSelected = active
             item.background = if (active) rounded(cAcc, 30) else null
             val ic = item.findViewWithTag<ImageView>("icon")
             ic?.setColorFilter(if (active) cOnAcc else cMute)
@@ -421,7 +436,9 @@ class MainActivity : Activity() {
                 p.visibility = View.VISIBLE
                 if (animate) {
                     p.alpha = 0f
-                    p.animate().alpha(1f).setDuration(220).start()
+                    p.translationY = dp(8).toFloat()
+                    p.animate().alpha(1f).translationY(0f).setDuration(220)
+                        .setInterpolator(DecelerateInterpolator()).start()
                 } else {
                     p.alpha = 1f
                 }
@@ -429,6 +446,10 @@ class MainActivity : Activity() {
                 p.animate().cancel()
                 p.visibility = View.GONE
             }
+        }
+        if (i == 0 && animate) {
+            rateServer = null
+            refresh()
         }
         if (i == 1) fillStats()
         if (i == 2) fillSettings()
@@ -469,7 +490,9 @@ class MainActivity : Activity() {
         flagBox = label("●", 22f, cDim).apply { background = circleBg(cSoft) }
         ipCountryView = label("ShareNet", 15f, cText, bold = true, gravity = Gravity.START)
         ipTextView = label("", 12f, cMute, gravity = Gravity.START)
-        val refreshBtn = iconCircle(R.drawable.ic_refresh, cAcc, cSoft, 38, 18).apply {
+        refreshBtn = iconCircle(R.drawable.ic_refresh, cAcc, cSoft, 46, 20).apply {
+            isFocusable = true
+            contentDescription = "تازه‌سازی آی‌پی"
             isClickable = true
             setOnClickListener { fetchIpInfo(true) }
             pressable(this)
@@ -495,7 +518,7 @@ class MainActivity : Activity() {
             background = rounded(cSoft, 30)
             setPadding(dp(18), dp(7), dp(18), dp(7))
         }
-        timerView = label("00:00:00", 52f, cDim, bold = true)
+        timerView = label(getString(R.string.timer_zero), 52f, cDim, bold = true)
         orb = OrbView(this, dark).apply {
             setOnClickListener {
                 if (ProxyService.server != null) ProxyService.stop(this@MainActivity)
@@ -583,7 +606,7 @@ class MainActivity : Activity() {
                 ),
                 lp(MATCH, WRAP, top = 6, bottom = 12)
             )
-            addView(primaryButton("برداشتن محدودیت") { askBatteryExemption() }, lp(MATCH, dp(48)))
+            addView(primaryButton("تنظیمات باتری") { askBatteryExemption() }, lp(MATCH, dp(48)))
         }
         content.addView(batteryCard, lp(MATCH, WRAP, top = 16))
 
@@ -612,7 +635,12 @@ class MainActivity : Activity() {
         // the number that matters, then the last 7 days
         weekTotalView = label("0 B", 40f, cText, bold = true, gravity = Gravity.START)
         col.addView(weekTotalView)
-        col.addView(label("مصرف ۷ روز اخیر", 13f, cMute, gravity = Gravity.START), lp(MATCH, WRAP, top = 0, bottom = 14))
+        col.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(icon(R.drawable.ic_clock, cMute, 16))
+            addView(label("مصرف ۷ روز اخیر", 13f, cMute, gravity = Gravity.START),
+                LinearLayout.LayoutParams(WRAP, WRAP).apply { marginStart = dp(6) })
+        }, lp(MATCH, WRAP, bottom = 14))
         chart = BarChartView(this, cAcc, cSoft, cLine, cText, cMute, regularTf, boldTf)
         col.addView(chart, lp(MATCH, WRAP, bottom = 22))
 
@@ -652,6 +680,7 @@ class MainActivity : Activity() {
     }
 
     private fun fillStats() {
+        lastStatsAt = SystemClock.elapsedRealtime()
         val s = UsageStore.snapshot(this)
         chart.setItems(s.bars.map { b ->
             BarChartView.Item(
@@ -666,9 +695,9 @@ class MainActivity : Activity() {
             )
         })
         weekTotalView.text = fmt(s.weekBytes)
-        stToday.text = fmt(s.todayBytes) + "  ·  " + clockShort(s.todaySecs)
-        stWeek.text = fmt(s.weekBytes) + "  ·  " + clockShort(s.weekSecs)
-        stAll.text = fmt(s.allBytes) + "  ·  " + clockShort(s.allSecs)
+        stToday.text = getString(R.string.usage_and_time, fmt(s.todayBytes), clockShort(s.todaySecs))
+        stWeek.text = getString(R.string.usage_and_time, fmt(s.weekBytes), clockShort(s.weekSecs))
+        stAll.text = getString(R.string.usage_and_time, fmt(s.allBytes), clockShort(s.allSecs))
         stSessions.text = s.sessions.toString()
     }
 
@@ -704,7 +733,7 @@ class MainActivity : Activity() {
 
         // background running
         batteryStatus = label("", 12.5f, cMute, gravity = Gravity.START)
-        batteryButton = primaryButton("برداشتن محدودیت") { askBatteryExemption() }
+        batteryButton = primaryButton("تنظیمات باتری") { askBatteryExemption() }
         val batCard = card(28).apply {
             setPadding(dp(16), dp(16), dp(16), dp(16))
             addView(label("اجرا در پس‌زمینه", 15f, cText, bold = true, gravity = Gravity.START))
@@ -755,25 +784,29 @@ class MainActivity : Activity() {
 
     private fun fillSettings() {
         val ok = batteryExempt()
-        batteryStatus.text = if (ok) "محدودیت باتری برداشته شده و ShareNet وسط کار قطع نمی‌شه."
+        batteryStatus.text = if (ok) "محدودیت باتری برای ShareNet برداشته شده."
         else "اندروید ممکنه با قفل شدن گوشی برنامه رو ببنده. محدودیت باتری رو بردار."
         batteryButton.visibility = if (ok) View.GONE else View.VISIBLE
     }
 
     // ---- public IP + country flag of the phone's connection
     private fun fetchIpInfo(force: Boolean) {
+        val session = ProxyService.server ?: return
         val now = SystemClock.elapsedRealtime()
         if (ipBusy) return
         if (!force && ipFetchedAt != 0L && now - ipFetchedAt < 120_000L) return
         ipBusy = true
+        refreshBtn.isEnabled = false
+        refreshBtn.animate().rotationBy(360f).alpha(0.55f).setDuration(480).start()
         Thread {
+            var result: Triple<String, String, String>? = null
             var conn: HttpURLConnection? = null
             try {
                 conn = URL("https://ipwho.is/?fields=success,ip,country,country_code").openConnection() as HttpURLConnection
                 conn.connectTimeout = 7000
                 conn.readTimeout = 7000
                 if (conn.responseCode == 200) {
-                    val body = conn.inputStream.bufferedReader().use { it.readText().take(4096) }
+                    val body = conn.inputStream.readTextLimited(4096)
                     val j = JSONObject(body)
                     if (j.optBoolean("success", false)) {
                         val ip = j.optString("ip", "")
@@ -781,9 +814,7 @@ class MainActivity : Activity() {
                         val country = j.optString("country", "").filter { !it.isISOControl() }.take(60)
                         val cc = j.optString("country_code", "").filter { it in 'A'..'Z' || it in 'a'..'z' }.take(2)
                         if (okIp) {
-                            ipText = ip
-                            ipCountry = country
-                            ipCc = cc
+                            result = Triple(ip, country, cc)
                         }
                     }
                 }
@@ -791,17 +822,31 @@ class MainActivity : Activity() {
                 // offline: keep what we had
             } finally {
                 try { conn?.disconnect() } catch (_: Exception) {}
+            }
+            runOnUiThread {
+                if (isDestroyed || isFinishing || ipSession !== session || ProxyService.server !== session) return@runOnUiThread
+                result?.let { (ip, country, cc) ->
+                    ipText = ip
+                    ipCountry = country
+                    ipCc = cc
+                }
                 ipFetchedAt = SystemClock.elapsedRealtime()
                 ipBusy = false
+                refreshBtn.isEnabled = true
+                refreshBtn.animate().alpha(1f).setDuration(160).start()
+                refresh()
             }
-            runOnUiThread { refresh() }
         }.start()
     }
 
     private fun startUpdate(info: UpdateInfo) {
         if (Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
             Toast.makeText(this, "اجازه نصب از این منبع رو روشن کن و دوباره بزن", Toast.LENGTH_LONG).show()
-            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            } catch (_: RuntimeException) {
+                Toast.makeText(this, "اجازه نصب رو از تنظیمات گوشی فعال کن", Toast.LENGTH_LONG).show()
+            }
             return
         }
         if (updating) return
@@ -869,20 +914,18 @@ class MainActivity : Activity() {
 
     private fun askBatteryExemption() {
         try {
-            startActivity(
-                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
-            )
-        } catch (e: Exception) {
-            try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
-            catch (e2: Exception) { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            Toast.makeText(this, "همه برنامه‌ها رو انتخاب کن و بهینه‌سازی ShareNet رو خاموش کن", Toast.LENGTH_LONG).show()
+        } catch (_: RuntimeException) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
         }
     }
 
     private fun handleIntent(i: Intent?) {
-        if (i?.getBooleanExtra("autostart", false) == true && ProxyService.server == null &&
-            ProxyService.usbDebuggingOn(this)) {
-            ProxyService.start(this)
-        }
+        // The launcher is public. Only the permission-protected alias can start sharing.
+        if (i == null || i.component?.className != "$packageName.AdbStart") return
+        if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        if (ProxyService.server == null && ProxyService.usbDebuggingOn(this)) ProxyService.start(this)
     }
 
     override fun onResume() {
@@ -893,6 +936,8 @@ class MainActivity : Activity() {
             updateAction.isEnabled = true
             updateAction.text = "بروزرسانی"
         }
+        exempt = batteryExempt()
+        if (tab == 2) fillSettings()
         handler.post(ticker)
     }
 
@@ -912,28 +957,38 @@ class MainActivity : Activity() {
             setShown(mainGroup, !gate)
         }
         // the card shows only while Android may still kill us in the background
-        setShown(batteryCard, adbOn && !batteryExempt())
-        if (tab == 1) fillStats()
-        if (tab == 2) fillSettings()
+        setShown(batteryCard, adbOn && !exempt)
+        if (tab == 1 && SystemClock.elapsedRealtime() - lastStatsAt >= 5000) fillStats()
         if (!adbOn) return
 
         val s = ProxyService.server
         val running = s != null
-        if (lastRunning != running) {
-            lastRunning = running
-            orb.setOn(running)
-            setShown(hintView, !running)
-            if (running) fetchIpInfo(true)
+        if (ipSession !== s || lastRunning == null) {
+            ipSession = s
+            ipBusy = false
+            ipFetchedAt = 0L
+            ipText = ""
+            ipCc = ""
+            ipCountry = ""
+            refreshBtn.animate().cancel()
+            refreshBtn.isEnabled = running
+            refreshBtn.alpha = if (running) 1f else 0.4f
         }
-        statusChip.text = if (running) "روشنه" else "خاموشه"
-        statusChip.setTextColor(if (running) cAcc else cMute)
-        statusChip.background = rounded(if (running) cAccSoft else cSoft, 30)
-        swapText(subView, if (running) "کامپیوتر می‌تونه از اینترنت گوشی استفاده کنه" else "برای شروع روی دکمه بزن")
-        timerView.setTextColor(if (running) cText else cDim)
+        if (lastRunning != running) {
+            orb.setOn(running, animate = lastRunning != null)
+            lastRunning = running
+            setShown(hintView, !running)
+            statusChip.text = if (running) "روشنه" else "خاموشه"
+            statusChip.setTextColor(if (running) cAcc else cMute)
+            statusChip.background = rounded(if (running) cAccSoft else cSoft, 30)
+            swapText(subView, if (running) "کامپیوتر می‌تونه از اینترنت گوشی استفاده کنه" else "برای شروع روی دکمه بزن")
+            timerView.setTextColor(if (running) cText else cDim)
+        }
 
+        if (tab != 0) return
         if (s != null) {
             val started = ProxyService.startedAtMs
-            timerView.text = if (started > 0L) clock(SystemClock.elapsedRealtime() - started) else "00:00:00"
+            timerView.text = if (started > 0L) clock(SystemClock.elapsedRealtime() - started) else getString(R.string.timer_zero)
 
             // live speed from the byte counters
             val now = SystemClock.elapsedRealtime()
@@ -960,12 +1015,12 @@ class MainActivity : Activity() {
             } else {
                 flagBox.text = "●"
                 flagBox.setTextColor(cAcc)
-                ipCountryView.text = "در حال گرفتن آیپی…"
+                ipCountryView.text = if (ipBusy) "در حال گرفتن آیپی…" else "آی‌پی پیدا نشد، دوباره بزن"
                 ipTextView.text = ""
             }
         } else {
             rateServer = null
-            timerView.text = "00:00:00"
+            timerView.text = getString(R.string.timer_zero)
             upView.text = fmtRate(0.0)
             downView.text = fmtRate(0.0)
             flagBox.text = "●"

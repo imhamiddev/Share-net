@@ -86,7 +86,7 @@ pub fn apply(cfg: &mut Settings, iana: &str) -> Result<String, String> {
         cfg.tz_auto_orig = auto_start().map(|v| v as i64).unwrap_or(-1);
     }
     // "Set time zone automatically" would switch it back by location: park the service
-    if cfg.tz_auto_orig >= 0 && cfg.tz_auto_orig != 4 {
+    if cfg.tz_auto_orig == 3 {
         set_auto_start(4);
     }
     if current().as_deref() != Some(id) && !set(id) {
@@ -101,10 +101,8 @@ pub fn restore(cfg: &mut Settings) {
         return;
     }
     let ok = set(&cfg.tz_orig);
-    if cfg.tz_auto_orig >= 0 && cfg.tz_auto_orig != 4 {
-        set_auto_start(cfg.tz_auto_orig as u32);
-    }
-    if ok || current().as_deref() == Some(cfg.tz_orig.as_str()) {
+    let auto_restored = cfg.tz_auto_orig != 3 || set_auto_start(3);
+    if auto_restored && (ok || current().as_deref() == Some(cfg.tz_orig.as_str())) {
         cfg.tz_orig.clear();
         cfg.tz_auto_orig = -1;
     }

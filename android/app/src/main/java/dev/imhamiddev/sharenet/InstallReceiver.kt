@@ -14,7 +14,11 @@ class InstallReceiver : BroadcastReceiver() {
                 @Suppress("DEPRECATION")
                 val confirm = i.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
                 confirm?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                if (confirm != null) c.startActivity(confirm)
+                try {
+                    if (confirm != null) c.startActivity(confirm)
+                } catch (_: RuntimeException) {
+                    Toast.makeText(c, "صفحه نصب باز نشد. دوباره امتحان کن", Toast.LENGTH_LONG).show()
+                }
             }
             PackageInstaller.STATUS_SUCCESS -> {}
             else -> Toast.makeText(c, "نصب نسخه جدید انجام نشد، دوباره امتحان کن", Toast.LENGTH_LONG).show()

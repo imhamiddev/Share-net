@@ -9,7 +9,6 @@ import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
-import android.view.MotionEvent
 import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
@@ -17,11 +16,12 @@ import android.view.animation.OvershootInterpolator
 import kotlin.math.min
 
 /** The big round power button: breathing rings, colour morph and a press / bounce feel. */
-class OrbView(context: Context, private val dark: Boolean = false) : View(context) {
+class OrbView @JvmOverloads constructor(context: Context, private val dark: Boolean = false) : View(context) {
 
     private val orange = Color.parseColor("#FF7A1A")
-    private val orangeHi = Color.parseColor("#FFA040")
-    private val orangeLo = Color.parseColor("#FF6200")
+    private var halo: RadialGradient? = null
+    private val arc = RectF()
+    private var connected = false
     private val offFill = Color.parseColor(if (dark) "#1B1B1E" else "#ECECF0")
     private val ringLine = Color.parseColor(if (dark) "#2A2A2E" else "#D8D8DE")
     private val onIcon = Color.parseColor("#190C00") // dark glyph on the solid orange button
@@ -46,7 +46,8 @@ class OrbView(context: Context, private val dark: Boolean = false) : View(contex
     }
 
     init {
-        setLayerType(LAYER_TYPE_SOFTWARE, null) // needed for the soft shadow
+        isFocusable = true
+        contentDescription = "شروع اشتراک اینترنت"
         isClickable = true
     }
 
@@ -54,9 +55,12 @@ class OrbView(context: Context, private val dark: Boolean = false) : View(contex
 
     fun setOn(on: Boolean, animate: Boolean = true) {
         val target = if (on) 1f else 0f
-        if (t == target) return
+        if (connected == on) return
+        connected = on
+        contentDescription = if (on) "توقف اشتراک اینترنت" else "شروع اشتراک اینترنت"
+        syncPulse()
         tAnim?.cancel()
-        if (!animate) {
+        if (!animate || !isShown) {
             t = target
             invalidate()
             return
@@ -80,40 +84,47 @@ class OrbView(context: Context, private val dark: Boolean = false) : View(contex
         animate().scaleX(1f).scaleY(1f).setDuration(480).setInterpolator(OvershootInterpolator(3.2f)).start()
     }
 
-    override fun onTouchEvent(e: MotionEvent): Boolean {
-        when (e.actionMasked) {
-            MotionEvent.ACTION_DOWN ->
-                animate().scaleX(0.93f).scaleY(0.93f).setDuration(110).setInterpolator(DecelerateInterpolator()).start()
-            MotionEvent.ACTION_UP -> {
-                animate().scaleX(1f).scaleY(1f).setDuration(380).setInterpolator(OvershootInterpolator(3f)).start()
-                if (e.x in 0f..width.toFloat() && e.y in 0f..height.toFloat()) performClick()
-            }
-            MotionEvent.ACTION_CANCEL ->
-                animate().scaleX(1f).scaleY(1f).setDuration(200).start()
-        }
-        return true
+    // Let View handle scrolling, cancellation, keyboard and accessibility clicks.
+    override fun setPressed(pressed: Boolean) {
+        super.setPressed(pressed)
+        if (!isEnabled) return
+        val scale = if (pressed) 0.94f else 1f
+        animate().scaleX(scale).scaleY(scale)
+            .setDuration(if (pressed) 100 else 320)
+            .setInterpolator(if (pressed) DecelerateInterpolator() else OvershootInterpolator(2f))
+            .start()
     }
 
-    override fun performClick(): Boolean = super.performClick()
+    override fun getAccessibilityClassName() = android.widget.Button::class.java.name
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        if (!pulser.isStarted) pulser.start()
+    private fun syncPulse() {
+        val motion = android.os.Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled()
+        val active = motion && connected && isAttachedToWindow && isShown && windowVisibility == VISIBLE
+        if (active && !pulser.isStarted) pulser.start()
+        if (!active && pulser.isStarted) {
+            pulser.cancel()
+            pulse = 0f
+            invalidate()
+        }
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        syncPulse()
     }
 
     override fun onDetachedFromWindow() {
         pulser.cancel()
         tAnim?.cancel()
+        t = if (connected) 1f else 0f
         super.onDetachedFromWindow()
     }
 
-    override fun onWindowVisibilityChanged(visibility: Int) {
-        super.onWindowVisibilityChanged(visibility)
-        if (visibility == VISIBLE) {
-            if (!pulser.isStarted) pulser.start()
-        } else {
-            pulser.cancel()
-        }
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val r = min(w, h) * 0.28f
+        halo = if (r > 0) RadialGradient(w / 2f, h / 2f, r * 1.7f, orange,
+            Color.TRANSPARENT, Shader.TileMode.CLAMP) else null
     }
 
     override fun onDraw(c: Canvas) {
@@ -134,14 +145,12 @@ class OrbView(context: Context, private val dark: Boolean = false) : View(contex
 
         // soft halo
         paint.style = Paint.Style.FILL
-        paint.alpha = 255
-        val haloA = (0.34f * t * 255).toInt()
-        paint.shader = RadialGradient(
-            cx, cy, r * 1.7f,
-            intArrayOf(Color.argb(haloA, 255, 122, 26), Color.TRANSPARENT), null, Shader.TileMode.CLAMP
-        )
-        c.drawCircle(cx, cy, r * 1.7f, paint)
-        paint.shader = null
+        if (t > 0f) {
+            paint.alpha = (0.34f * t * 255).toInt()
+            paint.shader = halo
+            c.drawCircle(cx, cy, r * 1.7f, paint)
+            paint.shader = null
+        }
 
         // two still rings around the button, like the reference design
         paint.style = Paint.Style.STROKE
@@ -175,7 +184,8 @@ class OrbView(context: Context, private val dark: Boolean = false) : View(contex
         paint.strokeWidth = dp(5f)
         paint.color = argb.evaluate(t, offIcon, onIcon) as Int
         val oy = ri * 0.06f
-        c.drawArc(RectF(cx - ri, cy - ri + oy, cx + ri, cy + ri + oy), -50f, 280f, false, paint)
+        arc.set(cx - ri, cy - ri + oy, cx + ri, cy + ri + oy)
+        c.drawArc(arc, -50f, 280f, false, paint)
         c.drawLine(cx, cy - ri * 1.05f, cx, cy - ri * 0.08f, paint)
         paint.style = Paint.Style.FILL
     }

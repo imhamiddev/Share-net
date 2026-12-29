@@ -8,11 +8,35 @@ import android.os.Build
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.io.InputStream
 
-data class UpdateInfo(val version: String, val apkUrl: String)
+/** Enforce the limit during the read, including for chunked responses. */
+internal fun InputStream.readTextLimited(limit: Int): String = bufferedReader().use { input ->
+    val result = StringBuilder()
+    val buf = CharArray(4096)
+    while (true) {
+        val n = input.read(buf)
+        if (n < 0) break
+        require(result.length + n <= limit)
+        result.append(buf, 0, n)
+    }
+    result.toString()
+}
+
+data class UpdateInfo(val version: String, val apkUrl: String, val digest: String)
 
 object UpdateChecker {
     private const val REPO = "imhamiddev/Share-net"
+
+    private const val APK = "ShareNet-Android.apk"
+    private const val MAX_SIZE = 64L * 1024 * 1024
+    private val sha256 = Regex("sha256:[0-9a-f]{64}")
+
+    internal fun valid(info: UpdateInfo) =
+        info.version.matches(Regex("v?[0-9]+(?:[.][0-9]+){1,3}")) &&
+            info.apkUrl == "https://github.com/$REPO/releases/download/${info.version}/$APK" &&
+            info.digest.matches(sha256)
 
     fun currentVersion(c: Context): String =
         try { c.packageManager.getPackageInfo(c.packageName, 0).versionName ?: "0" } catch (e: Exception) { "0" }
@@ -29,18 +53,17 @@ object UpdateChecker {
                 conn.setRequestProperty("Accept", "application/vnd.github+json")
                 conn.setRequestProperty("User-Agent", "ShareNet-Android")
                 if (conn.responseCode != 200) return@Thread
-                val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                val json = JSONObject(conn.inputStream.readTextLimited(512 * 1024))
                 val tag = json.getString("tag_name")
                 val assets = json.getJSONArray("assets")
-                var apk: String? = null
+                if (!isNewer(tag, currentVersion(c))) return@Thread
                 for (i in 0 until assets.length()) {
                     val a = assets.getJSONObject(i)
-                    if (a.getString("name").endsWith(".apk", ignoreCase = true)) {
-                        apk = a.getString("browser_download_url")
-                        break
-                    }
+                    if (a.getString("name") != APK) continue
+                    val info = UpdateInfo(tag, a.getString("browser_download_url"), a.optString("digest"))
+                    if (valid(info)) done(info)
+                    break
                 }
-                if (apk != null && isNewer(tag, currentVersion(c))) done(UpdateInfo(tag, apk))
             } catch (_: Exception) {
                 // offline or rate-limited: ignore
             } finally {
@@ -65,16 +88,20 @@ object UpdateChecker {
             val installer = c.packageManager.packageInstaller
             var id = -1
             try {
-                if (!info.apkUrl.startsWith("https://github.com/")) { onError("آدرس دانلود معتبر نیست"); return@Thread }
+                if (!valid(info)) { onError("آدرس دانلود معتبر نیست"); return@Thread }
                 conn = URL(info.apkUrl).openConnection() as HttpURLConnection
                 conn.instanceFollowRedirects = true
                 conn.connectTimeout = 15000
                 conn.readTimeout = 30000
                 conn.setRequestProperty("User-Agent", "ShareNet-Android")
                 if (conn.responseCode != 200) { onError("دانلود نشد (${conn.responseCode})"); return@Thread }
+                require(conn.url.protocol == "https")
                 val total = conn.contentLengthLong
+                require(total == -1L || total in 1..MAX_SIZE)
+                val hash = MessageDigest.getInstance("SHA-256")
 
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                params.setAppPackageName(c.packageName)
                 if (total > 0) params.setSize(total)
                 id = installer.createSession(params)
                 val sess = installer.openSession(id)
@@ -88,15 +115,22 @@ object UpdateChecker {
                         while (true) {
                             val n = input.read(buf)
                             if (n < 0) break
+                            require(done + n <= MAX_SIZE)
+                            hash.update(buf, 0, n)
                             out.write(buf, 0, n)
                             done += n
                             if (total > 0) {
-                                val pct = (done * 100 / total).toInt()
+                                val pct = (done * 100 / total).toInt().coerceAtMost(99)
                                 if (pct != lastPct) { lastPct = pct; onProgress(pct) }
                             }
                         }
                         sess.fsync(out)
                     }
+                }
+                val actual = hash.digest().joinToString("") { "%02x".format(it) }
+                if (done == 0L || (total > 0 && done != total) || "sha256:$actual" != info.digest) {
+                    onError("فایل با نسخه اصلی مطابقت نداره. نصب متوقف شد.")
+                    return@Thread
                 }
                 onProgress(100)
 
@@ -106,12 +140,12 @@ object UpdateChecker {
                     c, id, Intent(c, InstallReceiver::class.java).setPackage(c.packageName), flags
                 )
                 sess.commit(pi.intentSender)
-                sess.close()
-                session = null
+                id = -1 // committed, the installer owns the session now
             } catch (e: Exception) {
-                try { session?.abandon() } catch (_: Exception) {}
                 onError("دانلود نشد، اینترنت رو چک کن و دوباره امتحان کن")
             } finally {
+                try { session?.close() } catch (_: Exception) {}
+                if (id >= 0) try { installer.abandonSession(id) } catch (_: Exception) {}
                 try { conn?.disconnect() } catch (_: Exception) {}
             }
         }.start()

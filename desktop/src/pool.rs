@@ -159,11 +159,6 @@ impl Pool {
         })
     }
 
-    /// The classic single phone: its proxy and UDP gateway on the usual local ports.
-    pub fn single(socks: u16, gw: u16) -> Arc<Pool> {
-        Pool::new(vec![Backend::new("", "", socks, gw, true)], false)
-    }
-
     /// Every phone of the pool (also the ones switched off), in a fixed order.
     pub fn list(&self) -> Vec<Arc<Backend>> {
         self.list.read().unwrap().clone()

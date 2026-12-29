@@ -8,11 +8,10 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -42,33 +41,20 @@ class UdpGateway(
         private const val IDLE_MS = 120_000L
     }
 
-    private val pool = Executors.newCachedThreadPool()
-    @Volatile private var server: ServerSocket? = null
+    private val listener = LoopbackServer(32, ::handle)
+    internal val localPort get() = listener.port
+    // Shared across all TCP sessions, including reconnects.
+    private val pool = workers(MAX_FLOWS_PER_CONNECTION)
 
-    fun start() {
-        val s = ServerSocket()
-        s.reuseAddress = true
-        s.bind(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port))
-        server = s
-        pool.execute {
-            while (!s.isClosed) {
-                try {
-                    val c = s.accept()
-                    pool.execute { handle(c) }
-                } catch (e: IOException) {
-                    break
-                }
-            }
-        }
-    }
+    fun start() = listener.start(port)
 
     fun stop() {
-        try { server?.close() } catch (_: IOException) {}
+        listener.stop()
         pool.shutdownNow()
     }
 
     private class Flow(val socket: DatagramSocket) {
-        @Volatile var lastActivity = System.currentTimeMillis()
+        @Volatile var lastActivity = System.nanoTime()
     }
 
     private fun handle(client: Socket) {
@@ -79,11 +65,15 @@ class UdpGateway(
             val input = DataInputStream(BufferedInputStream(client.getInputStream()))
             val out = client.getOutputStream()
 
-            while (true) {
+            client.soTimeout = 15_000
+            var frame = ByteArray(2048)
+            while (!listener.stopped) {
                 val len = input.readUnsignedShort()
                 if (len < 3) return // malformed frame: drop the connection, tun2proxy reconnects
-                val p = ByteArray(len)
-                input.readFully(p)
+                if (len > frame.size) frame = ByteArray(len)
+                val p = frame
+                input.readFully(p, 0, len)
+                client.soTimeout = 180_000
 
                 val flags = p[0].toInt() and 0xFF
                 val connId = ((p[1].toInt() and 0xFF) shl 8) or (p[2].toInt() and 0xFF)
@@ -107,10 +97,7 @@ class UdpGateway(
         } catch (_: Exception) {
             // PC side closed the connection
         } finally {
-            for (f in flows.values) {
-                try { f.socket.close() } catch (_: Exception) {}
-            }
-            try { client.close() } catch (_: IOException) {}
+            flows.keys.forEach { closeFlow(flows, it) }
         }
     }
 
@@ -119,18 +106,23 @@ class UdpGateway(
         p: ByteArray, len: Int, connId: Int,
         flows: ConcurrentHashMap<Int, Flow>, out: OutputStream, outLock: Any,
     ) {
+        // The receive buffer can be larger than this frame. Never read a previous frame's tail.
+        if (len < 8) throw IOException("short address")
         var i = 3
         val host: String = when (p[i++].toInt() and 0xFF) {
             1 -> {
+                if (i + 6 > len) throw IOException("short IPv4")
                 val a = p.copyOfRange(i, i + 4); i += 4
                 InetAddress.getByAddress(a).hostAddress ?: return
             }
             4 -> {
+                if (i + 18 > len) throw IOException("short IPv6")
                 val a = p.copyOfRange(i, i + 16); i += 16
                 InetAddress.getByAddress(a).hostAddress ?: return
             }
             3 -> {
                 val n = p[i++].toInt() and 0xFF
+                if (n == 0 || i + n + 2 > len) throw IOException("invalid host")
                 val h = String(p, i, n, Charsets.UTF_8); i += n
                 h
             }
@@ -142,7 +134,7 @@ class UdpGateway(
         val dstPort = ((p[i].toInt() and 0xFF) shl 8) or (p[i + 1].toInt() and 0xFF)
         i += 2
         val dataLen = len - i
-        if (dataLen < 0) throw IndexOutOfBoundsException()
+        if (dstPort == 0 || dataLen > 65_507 || '\u0000' in host) throw IOException("invalid datagram")
 
         val dst = InetSocketAddress(host, dstPort)
         if (dst.isUnresolved) {
@@ -157,14 +149,18 @@ class UdpGateway(
                 return
             }
             val s = DatagramSocket()
-            s.soTimeout = POLL_MS
             val f = Flow(s)
             flows[connId] = f
             flowCount.incrementAndGet()
-            pool.execute { receiveLoop(f, connId, flows, out, outLock) }
+            try {
+                s.soTimeout = POLL_MS
+                pool.execute { receiveLoop(f, connId, flows, out, outLock) }
+            } catch (e: RejectedExecutionException) {
+                throw IOException("gateway at capacity", e)
+            }
             flow = f
         }
-        flow.lastActivity = System.currentTimeMillis()
+        flow.lastActivity = System.nanoTime()
         flow.socket.send(DatagramPacket(p, i, dataLen, dst))
         bytesUp.addAndGet(dataLen.toLong())
     }
@@ -182,10 +178,10 @@ class UdpGateway(
                 try {
                     f.socket.receive(pkt)
                 } catch (_: SocketTimeoutException) {
-                    if (System.currentTimeMillis() - f.lastActivity > IDLE_MS) break
+                    if (System.nanoTime() - f.lastActivity > IDLE_MS * 1_000_000L) break
                     continue
                 }
-                f.lastActivity = System.currentTimeMillis()
+                f.lastActivity = System.nanoTime()
                 bytesDown.addAndGet(pkt.length.toLong())
                 val src = pkt.address?.address ?: continue
                 writeFrame(out, outLock, FLAG_DATA, connId, src, pkt.port, buf, pkt.length)

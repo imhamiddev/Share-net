@@ -11,8 +11,12 @@ android {
         applicationId = "dev.imhamiddev.sharenet"
         minSdk = 24
         targetSdk = 34
-        versionCode = (System.getenv("APP_VERSION_CODE") ?: "1").toInt()
-        versionName = System.getenv("APP_VERSION") ?: "1.0.0"
+        // Keep local and untagged builds compatible with the bundled desktop app.
+        val version = System.getenv("APP_VERSION") ?: rootProject.file("../desktop/Cargo.toml")
+            .readLines().first { it.startsWith("version =") }.substringAfter('=').trim().trim('"')
+        val (major, minor, patch) = version.substringBefore('-').split('.').map { it.toInt() }
+        versionCode = System.getenv("APP_VERSION_CODE")?.toInt() ?: (major * 10000 + minor * 100 + patch)
+        versionName = version
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -35,7 +39,11 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
 }

@@ -107,11 +107,31 @@ const FIREFOX: &str = r"HKLM\SOFTWARE\Policies\Mozilla\Firefox\Preferences";
 const DNS_POLICY: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient";
 const LOCATION_POLICY: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors";
 
+// Recovery data lives in a user-writable file. Only accept entries the app can create.
+fn owned_value(key: &str, name: &str) -> bool {
+    match key {
+        DNS_POLICY => name == "DisableSmartNameResolution",
+        LOCATION_POLICY => name == "DisableLocation",
+        FIREFOX => matches!(name, "media.peerconnection.ice.default_address_only" | "geo.enabled" | "intl.accept_languages"),
+        _ => CHROMIUM.iter().any(|(_, k)| *k == key)
+            && matches!(name, "WebRtcIPHandling" | "DefaultGeolocationSetting"),
+    }
+}
+
+fn owned_list(key: &str) -> bool {
+    CHROMIUM.iter().any(|(_, k)| key == format!(r"{k}\ForcedLanguages"))
+}
+
+fn valid_culture(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 85 && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
 /// Close the leaks that do not depend on the country (IPv6, DNS). Safe to call without internet.
-pub fn protect(cfg: &mut Settings) {
-    crate::winfw::ipv6_block_on();
+pub fn protect(cfg: &mut Settings) -> bool {
+    if !crate::winfw::ipv6_block_on() { return false; }
     add_value(cfg, DNS_POLICY, "DisableSmartNameResolution", "REG_DWORD", "1");
     let _ = run("ipconfig", &["/flushdns"]);
+    true
 }
 
 /// Line the PC up with the country `cc` ("de"). Returns notes about what could not be done.
@@ -138,12 +158,16 @@ pub fn align(cfg: &mut Settings, cc: &str) -> Vec<String> {
         if let Some(t) = ps("(Get-Culture).Name; (Get-WinHomeLocation).GeoId") {
             let mut l = t.lines().map(|x| x.trim()).filter(|x| !x.is_empty());
             if let (Some(name), Some(geo)) = (l.next(), l.next()) {
-                if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && geo.parse::<i64>().is_ok() {
+                if valid_culture(name) && geo.parse::<u32>().is_ok() {
                     cfg.culture_orig = name.to_string();
                     cfg.geoid_orig = geo.parse().unwrap_or(-1);
                 }
             }
         }
+    }
+    if !valid_culture(&cfg.culture_orig) || cfg.geoid_orig < 0 {
+        notes.push("تنظیمات فعلی منطقه قابل ذخیره نبود، تغییری انجام نشد".into());
+        return notes;
     }
     // `locale` comes from the table above, never from the internet
     let script = format!(
@@ -164,8 +188,8 @@ pub fn restore(cfg: &mut Settings) {
     for e in std::mem::take(&mut cfg.geo_regs) {
         let parts: Vec<&str> = e.splitn(3, '|').collect();
         let ok = match parts.as_slice() {
-            ["V", key, name] => run("reg", &["delete", key, "/v", name, "/f"]).is_some() || !value_exists(key, name),
-            ["K", key] => run("reg", &["delete", key, "/f"]).is_some() || !key_exists(key),
+            ["V", key, name] if owned_value(key, name) => run("reg", &["delete", key, "/v", name, "/f"]).is_some() || !value_exists(key, name),
+            ["K", key] if owned_list(key) => run("reg", &["delete", key, "/f"]).is_some() || !key_exists(key),
             _ => true,
         };
         if !ok {
@@ -173,7 +197,10 @@ pub fn restore(cfg: &mut Settings) {
         }
     }
     cfg.geo_regs = left;
-    if !cfg.culture_orig.is_empty() {
+    if !valid_culture(&cfg.culture_orig) {
+        cfg.culture_orig.clear();
+        cfg.geoid_orig = -1;
+    } else {
         let name = cfg.culture_orig.clone();
         let mut script = format!("Set-Culture '{name}'");
         if cfg.geoid_orig >= 0 {
@@ -226,6 +253,16 @@ pub fn open_clean_browser(cc: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_our_policy_names_can_be_restored() {
+        assert!(owned_value(DNS_POLICY, "DisableSmartNameResolution"));
+        assert!(!owned_value(DNS_POLICY, "other"));
+        assert!(!owned_list(CHROMIUM[0].1));
+        assert!(owned_list(&format!(r"{}\ForcedLanguages", CHROMIUM[0].1)));
+        assert!(valid_culture("fa-IR"));
+        assert!(!valid_culture("en'"));
+    }
 
     #[test]
     fn locales_are_sorted_and_unique() {

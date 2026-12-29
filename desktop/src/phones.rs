@@ -93,7 +93,7 @@ impl Monitor {
         }
         self.last.insert(serial.to_string(), (now, c));
         let total = self.total.entry(serial.to_string()).or_insert(0);
-        *total += du + dd;
+        *total = total.saturating_add(du).saturating_add(dd);
         let used = *total;
         let s = self.smooth.entry(serial.to_string()).or_insert((0.0, 0.0));
         s.0 = ema(s.0, dd as f64 / dt);

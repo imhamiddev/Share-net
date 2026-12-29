@@ -2,6 +2,7 @@
 
 slint::include_modules!();
 
+#[cfg(windows)]
 mod lnk;
 mod relay;
 mod settings;
@@ -16,6 +17,8 @@ mod tz;
 mod tzmap;
 mod usage;
 mod winfw;
+#[cfg(test)]
+mod tests;
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
@@ -73,6 +76,10 @@ struct Dev {
 }
 
 struct AppState {
+    // A poll that started before the user clicked disconnect must not tear down the next tunnel.
+    operation: Mutex<()>,
+    // Counters sampled before tunnel startup. A phone may have shared in a previous session.
+    baseline: Mutex<Option<StatsAcc>>,
     tunnel: Mutex<Option<Child>>,
     /// local SOCKS5/UDP front for the phone, only running with the split-tunnel engine
     relay: Mutex<Option<relay::Relay>>,
@@ -96,7 +103,6 @@ struct Shared {
     update_digest: Mutex<Option<String>>,
     /// phones seen by the last status check (for the picker)
     devs: Mutex<Vec<Dev>>,
-    ip_busy: AtomicBool,
     diag_busy: AtomicBool,
     last_report: Mutex<String>,
     /// every program offered by the picker (name, path), and the part currently shown
@@ -125,6 +131,7 @@ struct Status {
 }
 
 struct ConnectInfo {
+    notes: Vec<String>,
     /// the phone app is too old for live stats / UDP (the user can update it with a button)
     phone_outdated: bool,
     /// the phone app is NEWER than this Windows app (the user should update Windows)
@@ -138,6 +145,7 @@ struct ConnectInfo {
 
 #[derive(Clone, Copy)]
 struct PhoneStats {
+    started: u64,
     up: u64,
     down: u64,
     /// connections the phone has open right now
@@ -148,13 +156,20 @@ struct PhoneStats {
 /// (a phone that leaves or restarts never makes the total jump).
 #[derive(Default)]
 struct StatsAcc {
-    ports: std::collections::HashMap<u16, (u64, u64)>,
+    ports: std::collections::HashMap<u16, PhoneStats>,
     up: u64,
     down: u64,
 }
 
 impl StatsAcc {
-    fn sample(&mut self) -> Option<PhoneStats> {
+    fn record(&mut self, port: u16, current: PhoneStats) {
+        let previous = self.ports.insert(port, current).filter(|p| p.started == current.started);
+        let delta = |n: u64, prev: u64| n.checked_sub(prev).unwrap_or(n);
+        self.up = self.up.saturating_add(delta(current.up, previous.map_or(0, |p| p.up)));
+        self.down = self.down.saturating_add(delta(current.down, previous.map_or(0, |p| p.down)));
+    }
+
+    fn sample(&mut self) -> Option<(u64, u64)> {
         let ports: Vec<u16> = match current_pool() {
             Some(p) => p.list().iter().filter(|b| b.usable()).map(|b| b.socks).collect(),
             None => vec![PORT],
@@ -163,17 +178,10 @@ impl StatsAcc {
         for port in ports {
             if let Some(p) = fetch_stats_port(port) {
                 any = true;
-                let (pu, pd) = self.ports.get(&port).copied().unwrap_or((0, 0));
-                self.up += if p.up >= pu { p.up - pu } else { p.up };
-                self.down += if p.down >= pd { p.down - pd } else { p.down };
-                self.ports.insert(port, (p.up, p.down));
+                self.record(port, p);
             }
         }
-        if any {
-            Some(PhoneStats { up: self.up, down: self.down, active: 0 })
-        } else {
-            None
-        }
+        any.then_some((self.up, self.down))
     }
 }
 
@@ -403,9 +411,10 @@ fn socks_probe() -> bool {
                 let mut ok = socks_probe_port(b.socks);
                 if !ok {
                     // a phone that was unplugged and plugged back lost its adb forwards: put them back
-                    let _ = adb_on(&b.serial, &["forward", &format!("tcp:{}", b.socks), &format!("tcp:{PORT}")]);
-                    let _ = adb_on(&b.serial, &["forward", &format!("tcp:{}", b.gw), &format!("tcp:{UDP_PORT}")]);
-                    ok = socks_probe_port(b.socks);
+                    ok = forward(&b.serial, b.socks, PORT).is_ok() && socks_probe_port(b.socks);
+                    if ok && b.udp.load(Ordering::SeqCst) {
+                        let _ = forward(&b.serial, b.gw, UDP_PORT);
+                    }
                 }
                 b.alive.store(ok, Ordering::SeqCst);
             }
@@ -416,7 +425,10 @@ fn socks_probe() -> bool {
 }
 
 fn udpgw_probe() -> bool {
-    udpgw_probe_port(UDP_PORT)
+    match current_pool() {
+        Some(p) => p.list().iter().any(|b| b.usable() && b.udp.load(Ordering::SeqCst) && udpgw_probe_port(b.gw)),
+        None => udpgw_probe_port(UDP_PORT),
+    }
 }
 
 /// Does a phone's UDP gateway answer a keep-alive frame?
@@ -453,125 +465,97 @@ fn fetch_stats_port(port: u16) -> Option<PhoneStats> {
     // 10-byte reply header + up(8) down(8) active(4) udp flows(4) started(8)
     let mut r = [0u8; 42];
     s.read_exact(&mut r).ok()?;
-    if r[1] != 0 {
+    if r[..10] != [5, 0, 0, 1, 0, 0, 0, 0, 0, 0] {
         return None;
     }
     let up = u64::from_be_bytes(r[10..18].try_into().ok()?);
     let down = u64::from_be_bytes(r[18..26].try_into().ok()?);
     let active = u32::from_be_bytes(r[26..30].try_into().ok()?);
-    Some(PhoneStats { up, down, active })
+    let started = u64::from_be_bytes(r[34..42].try_into().ok()?);
+    Some(PhoneStats { up, down, active, started })
 }
 
-/// Plain-HTTP GET *through the phone's proxy* (not through the TUN). Returns the body.
-fn proxy_http_get(host: &str, path: &str) -> Option<String> {
-    let addr: SocketAddr = ([127, 0, 0, 1], primary_port()).into();
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(8))).ok()?;
-    s.set_write_timeout(Some(Duration::from_secs(8))).ok()?;
-    s.write_all(&[5, 1, 0]).ok()?;
-    let mut b = [0u8; 2];
-    s.read_exact(&mut b).ok()?;
-    if b != [5, 0] {
-        return None;
-    }
-    let hb = host.as_bytes();
-    let mut req = vec![5, 1, 0, 3, hb.len() as u8];
-    req.extend_from_slice(hb);
-    req.extend_from_slice(&80u16.to_be_bytes());
-    s.write_all(&req).ok()?;
-    let mut r = [0u8; 10];
-    s.read_exact(&mut r).ok()?;
-    if r[1] != 0 {
-        return None;
-    }
-    // HTTP/1.0 so the answer is never chunked
-    s.write_all(
-        format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: ShareNet\r\nConnection: close\r\n\r\n")
-            .as_bytes(),
-    )
-    .ok()?;
-    // never read more than 64 KB: the answer comes from the internet and must not fill the memory
-    let mut raw: Vec<u8> = Vec::new();
-    s.take(64 * 1024).read_to_end(&mut raw).ok()?;
-    let body = String::from_utf8_lossy(&raw).to_string();
-    let (head, payload) = body.split_once("\r\n\r\n")?;
-    if !head.starts_with("HTTP/1.") || !head.contains(" 200") {
-        return None;
-    }
-    Some(payload.trim().to_string())
+#[derive(Default)]
+struct NetworkInfo {
+    ip: Option<String>,
+    country: Option<String>,
+    code: Option<String>,
+    zone: Option<String>,
 }
 
-/// Ask the outside world for our IP *through the phone's proxy* (not through the TUN).
-fn fetch_ip_via_proxy() -> Option<String> {
-    // the answer travels over plain HTTP: only accept something that really is an IP address
-    let ip = proxy_http_get("api.ipify.org", "/")?;
-    ip.trim().parse::<std::net::IpAddr>().ok().map(|a| a.to_string())
-}
-
-/// (country name, two-letter country code) of the IP the internet sees us as.
-fn fetch_country_via_proxy() -> Option<(String, String)> {
-    let body = proxy_http_get("ip-api.com", "/json/?fields=country,countryCode")?;
-    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
-    // plain HTTP again: keep it short and free of control characters before it reaches the UI
-    let c: String = v.get("country")?.as_str()?.chars().filter(|ch| !ch.is_control()).take(60).collect();
-    if c.is_empty() {
+fn parse_network_info(body: &str) -> Option<NetworkInfo> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    if v["success"].as_bool() != Some(true) {
         return None;
     }
-    let cc: String = v
-        .get("countryCode")
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .chars()
-        .filter(|ch| ch.is_ascii_alphabetic())
-        .take(2)
-        .collect::<String>()
-        .to_lowercase();
-    Some((c, if cc.len() == 2 { cc } else { String::new() }))
+    let ip = v["ip"].as_str()?.parse::<std::net::IpAddr>().ok()?;
+    let country = v["country"].as_str()
+        .filter(|s| !s.is_empty() && s.chars().count() <= 60 && !s.contains(char::is_control))
+        .map(str::to_owned);
+    let code = v["country_code"].as_str()
+        .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(str::to_ascii_lowercase);
+    let zone = v["timezone"]["id"].as_str().and_then(tz::clean_iana);
+    Some(NetworkInfo { ip: Some(ip.to_string()), country, code, zone })
 }
 
-/// (IANA time zone like "Europe/Berlin", lower-case country code) of the IP the internet sees us as.
-fn fetch_geo_via_proxy() -> Option<(String, String)> {
-    let body = proxy_http_get("ip-api.com", "/json/?fields=timezone,countryCode")?;
-    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
-    let tzn = tz::clean_iana(v.get("timezone")?.as_str()?)?;
-    let cc: String = v
-        .get("countryCode")?
-        .as_str()?
-        .chars()
-        .filter(|c| c.is_ascii_alphabetic())
-        .take(2)
-        .collect::<String>()
-        .to_lowercase();
-    (cc.len() == 2).then_some((tzn, cc))
+/// One authenticated lookup for the address, country and time zone. Never fall back to PC networking.
+fn network_info() -> NetworkInfo {
+    let Ok(proxy) = ureq::Proxy::new(format!("socks5://127.0.0.1:{}", primary_port())) else {
+        return NetworkInfo::default();
+    };
+    let agent = ureq::AgentBuilder::new()
+        .proxy(proxy)
+        .redirects(0)
+        .timeout(Duration::from_secs(5))
+        .build();
+    let get = |url: &str| -> Option<String> {
+        let response = agent.get(url).set("User-Agent", "ShareNet").call().ok()?;
+        if response.status() != 200 { return None; }
+        let mut text = String::new();
+        response.into_reader().take(16385).read_to_string(&mut text).ok()?;
+        (text.len() <= 16384).then_some(text)
+    };
+    if let Some(info) = get("https://ipwho.is/?fields=success,ip,country,country_code,timezone")
+        .and_then(|body| parse_network_info(&body)) {
+        return info;
+    }
+    let ip = get("https://api.ipify.org/")
+        .and_then(|body| body.trim().parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_string());
+    NetworkInfo { ip, ..Default::default() }
 }
 
 /// The country code the PC is currently lined up with (for the "clean browser" button).
 static GEO_CC: Mutex<String> = Mutex::new(String::new());
 
-/// "Same country as the IP" mode on: close the leaks (IPv6, DNS), then line the PC up with the
-/// country of the phone's IP. Returns what could not be done (empty = all fine or mode off).
-fn geo_apply(st: &AppState) -> Vec<String> {
-    if !st.settings.lock().unwrap().geo_mode {
+fn geo_protect(st: &AppState) -> Result<(), String> {
+    let mut g = st.settings.lock().unwrap();
+    if g.geo_mode && !g.geo_active {
+        if !geo::protect(&mut g) {
+            return Err("محافظت IPv6 فعال نشد، تنظیمات فایروال ویندوز رو بررسی کن".into());
+        }
+        g.geo_active = true;
+        settings::save(&g);
+    }
+    Ok(())
+}
+
+fn geo_apply(st: &AppState, info: &NetworkInfo) -> Vec<String> {
+    let mut g = st.settings.lock().unwrap();
+    if !g.geo_mode || !g.geo_active || !st.expected.load(Ordering::SeqCst) {
         return Vec::new();
     }
     let mut notes = Vec::new();
-    {
-        // leaks first: they do not need the internet and must never wait for the lookup below
-        let mut g = st.settings.lock().unwrap();
-        g.geo_active = true;
-        geo::protect(&mut g);
-        settings::save(&g);
-    }
-    let Some((iana, cc)) = fetch_geo_via_proxy() else {
-        notes.push("کشور آیپی پیدا نشد؛ فقط جلوی نشتی‌ها گرفته شد".to_string());
+    let (Some(iana), Some(cc)) = (&info.zone, &info.code) else {
+        notes.push("کشور یا منطقه زمانی پیدا نشد، تنظیمات منطقه تغییر نکرد".to_string());
         return notes;
     };
     *GEO_CC.lock().unwrap() = cc.clone();
-    let mut g = st.settings.lock().unwrap();
-    if let Err(e) = tz::apply(&mut g, &iana) {
+    if let Err(e) = tz::apply(&mut g, iana) {
         notes.push(e);
     }
-    notes.extend(geo::align(&mut g, &cc));
+    notes.extend(geo::align(&mut g, cc));
     settings::save(&g); // what was changed is written down even if a step failed half way
     notes
 }
@@ -593,6 +577,7 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut r = dec.read_info().ok()?;
+    if r.info().width > 1024 || r.info().height > 1024 { return None; }
     let mut buf = vec![0u8; r.output_buffer_size()];
     let info = r.next_frame(&mut buf).ok()?;
     let raw = &buf[..info.buffer_size()];
@@ -630,33 +615,34 @@ fn load_flag_pixels(cc: &str) -> Option<(u32, u32, Vec<u8>)> {
     }
     let dir = settings::data_dir()?.join("flags");
     let file = dir.join(format!("{cc}.png"));
-    let bytes = match std::fs::read(&file) {
-        Ok(b) if !b.is_empty() => b,
-        _ => {
-            let resp = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(8))
-                .build()
-                .get(&format!("https://flagcdn.com/w160/{cc}.png"))
-                .call()
-                .ok()?;
-            let mut b = Vec::new();
-            resp.into_reader().take(300 * 1024).read_to_end(&mut b).ok()?;
-            // only keep it if it really is a picture we can read
-            decode_png_rgba(&b)?;
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(&file, &b);
-            b
+    if let Ok(f) = std::fs::File::open(&file) {
+        let mut bytes = Vec::new();
+        if f.take(300 * 1024).read_to_end(&mut bytes).is_ok() {
+            if let Some(px) = decode_png_rgba(&bytes) { return Some(px); }
         }
-    };
-    decode_png_rgba(&bytes)
+    }
+    let proxy = ureq::Proxy::new(format!("socks5://127.0.0.1:{}", primary_port())).ok()?;
+    let resp = ureq::AgentBuilder::new()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(8))
+        .build()
+        .get(&format!("https://flagcdn.com/w160/{cc}.png"))
+        .call()
+        .ok()?;
+    let mut bytes = Vec::new();
+    resp.into_reader().take(300 * 1024).read_to_end(&mut bytes).ok()?;
+    let px = decode_png_rgba(&bytes)?;
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(&file, &bytes);
+    Some(px)
 }
 
 /// Fetch the flag in the background and show it on the home screen.
-fn show_flag(weak: Weak<MainWindow>, cc: String) {
+fn show_flag(weak: Weak<MainWindow>, cc: String, request: i32) {
     std::thread::spawn(move || {
         let px = load_flag_pixels(&cc);
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            if !ui.get_connected() {
+            if !ui.get_connected() || ui.get_ip_request() != request {
                 return;
             }
             match px {
@@ -751,18 +737,42 @@ fn tunnel_alive(st: &AppState) -> bool {
     }
 }
 
-fn remove_forwards() {
-    for p in [PORT, UDP_PORT] {
-        let _ = adb(&["forward", "--remove", &format!("tcp:{p}")]);
+// ADB forwards are shared by all adb clients on the PC. Never rebind another device's port.
+static FORWARDS: Mutex<Vec<(String, u16, u16)>> = Mutex::new(Vec::new());
+
+fn mapped(list: &str, serial: &str, local: u16, remote: u16) -> bool {
+    let (from, to) = (format!("tcp:{local}"), format!("tcp:{remote}"));
+    list.lines().any(|line| line.split_whitespace().eq([serial, &from, &to]))
+}
+
+fn forward(serial: &str, local: u16, remote: u16) -> Result<(), String> {
+    let result = adb_on(serial, &["forward", "--no-rebind", &format!("tcp:{local}"), &format!("tcp:{remote}")]);
+    if let Err(e) = result {
+        // A previous run may already have set up exactly this mapping.
+        let list = adb_on(serial, &["forward", "--list"]).unwrap_or_default();
+        if !mapped(&list, serial, local, remote) { return Err(e); }
     }
-    // the phones of a multi-phone connection
-    if let Some(pool) = POOL.lock().unwrap().take() {
-        for b in pool.list().iter() {
-            for p in [b.socks, b.gw] {
-                let _ = adb_on(&b.serial, &["forward", "--remove", &format!("tcp:{p}")]);
-            }
+    let entry = (serial.to_string(), local, remote);
+    let mut tracked = FORWARDS.lock().unwrap();
+    if !tracked.contains(&entry) { tracked.push(entry); }
+    Ok(())
+}
+
+fn clear_forwards(only: Option<&str>) {
+    let entries: Vec<_> = FORWARDS.lock().unwrap()
+        .extract_if(.., |(serial, _, _)| only.is_none_or(|s| s == serial)).collect();
+    if entries.is_empty() { return; }
+    let Ok(list) = adb_with(None, &["forward", "--list"]) else { return };
+    for (serial, local, remote) in entries {
+        if mapped(&list, &serial, local, remote) {
+            let _ = adb_on(&serial, &["forward", "--remove", &format!("tcp:{local}")]);
         }
     }
+}
+
+fn remove_forwards() {
+    POOL.lock().unwrap().take();
+    clear_forwards(None);
 }
 
 /// The version name of the ShareNet app on the phone (e.g. "1.1.0"), if adb can tell.
@@ -784,22 +794,27 @@ fn app_installed_on_phone() -> bool {
 /// turned the kill switch on, shut the PC's internet so the real IP never leaks.
 fn on_drop(st: &AppState) {
     st.expected.store(false, Ordering::SeqCst);
-    winfw::unblock_apps();
     let ks = st.settings.lock().unwrap().kill_switch;
     if ks && winfw::killswitch_on() {
         st.killed.store(true, Ordering::SeqCst);
     }
+    kill_tunnel(st);
+    dl::pause_all();
+    usage::save();
+    remove_forwards();
+    winfw::unblock_apps();
+    geo_restore(st);
 }
 
 fn status(st: &AppState) -> Status {
+    let _guard = st.operation.lock().unwrap();
     let mut connected = tunnel_alive(st);
     let mut dropped = false;
     let mut dropped_reason = String::new();
 
     if !connected && st.expected.load(Ordering::SeqCst) {
         // the tunnel process ended on its own while a connection was supposed to be up
-        kill_tunnel(st);
-        remove_forwards();
+        on_drop(st);
         dropped = true;
         dropped_reason = "tunnel".into();
     }
@@ -808,7 +823,6 @@ fn status(st: &AppState) -> Status {
     if connected && ds != "ready" {
         // phone unplugged / USB debugging turned off while connected
         if st.missing.fetch_add(1, Ordering::SeqCst) >= 1 {
-            kill_tunnel(st);
             st.missing.store(0, Ordering::SeqCst);
             connected = false;
             dropped = true;
@@ -819,8 +833,6 @@ fn status(st: &AppState) -> Status {
         if connected && !socks_probe() {
             // the user pressed "stop" on the phone: close the PC side as well
             if st.proxy_missing.fetch_add(1, Ordering::SeqCst) >= 1 {
-                kill_tunnel(st);
-                remove_forwards();
                 st.proxy_missing.store(0, Ordering::SeqCst);
                 connected = false;
                 dropped = true;
@@ -830,7 +842,7 @@ fn status(st: &AppState) -> Status {
             st.proxy_missing.store(0, Ordering::SeqCst);
         }
     }
-    if dropped {
+    if dropped && st.expected.load(Ordering::SeqCst) {
         on_drop(st);
     }
     let app_installed = ds == "ready" && app_installed_on_phone();
@@ -925,13 +937,20 @@ fn start_split(st: &AppState, cfg: &Settings, pool: Arc<pool::Pool>) -> Result<C
     Ok(child)
 }
 
-/// Start the phone app (it starts the proxy service) and wait until the proxy answers.
+/// New phone builds protect the adb entry point with android.permission.DUMP.
+/// Older builds only support the original MainActivity extra.
+fn launch_phone(serial: &str) {
+    let result = adb_on(serial, &["shell", "am", "start", "-n", &format!("{PKG}/.AdbStart")]);
+    if !matches!(result, Ok(ref msg) if !msg.contains("Error")) {
+        let _ = adb_on(serial, &[
+            "shell", "am", "start", "-n", &format!("{PKG}/.MainActivity"), "--ez", "autostart", "true",
+        ]);
+    }
+}
+
 fn launch_and_wait_proxy(secs: u64) -> bool {
-    let _ = adb(&[
-        "shell", "am", "start", "-n",
-        &format!("{PKG}/.MainActivity"),
-        "--ez", "autostart", "true",
-    ]);
+    let Some(serial) = SELECTED.lock().unwrap().clone() else { return false };
+    launch_phone(&serial);
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
         if socks_probe() {
@@ -945,11 +964,13 @@ fn launch_and_wait_proxy(secs: u64) -> bool {
 /// Connect, and if it fails leave nothing behind: no half-started tunnel engine, no relay holding
 /// its port and no adb forwards (the next attempt would otherwise trip over them).
 fn connect(st: &AppState) -> Result<ConnectInfo, String> {
+    let _guard = st.operation.lock().unwrap();
     let res = connect_inner(st);
     if res.is_err() {
         st.expected.store(false, Ordering::SeqCst);
         kill_tunnel(st);
         remove_forwards();
+        geo_restore(st);
     }
     res
 }
@@ -957,19 +978,17 @@ fn connect(st: &AppState) -> Result<ConnectInfo, String> {
 /// Connect through several phones at once. Each phone gets its own local ports; one relay in
 /// front of them hands every new connection to the phone with the fewest open connections.
 /// Get one phone ready: adb forwards, start its app, wait until its proxy answers.
-/// Returns (the phone, its UDP gateway works, its app is too old for live stats).
-fn prepare_phone(d: &Dev, i: usize, udp: bool) -> Option<(pool::Backend, bool, bool)> {
+/// Returns (the phone, its UDP gateway works, its initial counters if supported).
+fn prepare_phone(d: &Dev, i: usize, udp: bool) -> Option<(pool::Backend, bool, Option<PhoneStats>)> {
     let installed = adb_on(&d.serial, &["shell", "pm", "path", PKG]).map(|o| o.contains("package:")).unwrap_or(false);
     if !installed {
         return None;
     }
     let sp = POOL_SOCKS_BASE + i as u16;
     let gp = POOL_GW_BASE + i as u16;
-    adb_on(&d.serial, &["forward", &format!("tcp:{sp}"), &format!("tcp:{PORT}")]).ok()?;
-    if udp {
-        let _ = adb_on(&d.serial, &["forward", &format!("tcp:{gp}"), &format!("tcp:{UDP_PORT}")]);
-    }
-    let _ = adb_on(&d.serial, &["shell", "am", "start", "-n", &format!("{PKG}/.MainActivity"), "--ez", "autostart", "true"]);
+    forward(&d.serial, sp, PORT).ok()?;
+    let udp = udp && forward(&d.serial, gp, UDP_PORT).is_ok();
+    launch_phone(&d.serial);
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut up = false;
     while Instant::now() < deadline {
@@ -980,6 +999,7 @@ fn prepare_phone(d: &Dev, i: usize, udp: bool) -> Option<(pool::Backend, bool, b
         std::thread::sleep(Duration::from_millis(500));
     }
     if !up {
+        clear_forwards(Some(&d.serial));
         return None;
     }
     let mut udp_ok = false;
@@ -992,15 +1012,14 @@ fn prepare_phone(d: &Dev, i: usize, udp: bool) -> Option<(pool::Backend, bool, b
             std::thread::sleep(Duration::from_millis(300));
         }
     }
-    let outdated = fetch_stats_port(sp).is_none();
-    Some((pool::Backend::new(&d.serial, &d.name, sp, gp, udp_ok), udp_ok, outdated))
+    Some((pool::Backend::new(&d.serial, &d.name, sp, gp, udp_ok), udp_ok, fetch_stats_port(sp)))
 }
 
 fn connect_pool(st: &AppState, cfg: &Settings, set: Vec<Dev>) -> Result<ConnectInfo, String> {
     let set: Vec<Dev> = set.into_iter().take(8).collect();
     // prepare every phone at the same time (forward, start the app, wait for its proxy)
     let udp = cfg.udp;
-    let results: Vec<Option<(pool::Backend, bool, bool)>> = std::thread::scope(|sc| {
+    let results: Vec<Option<(pool::Backend, bool, Option<PhoneStats>)>> = std::thread::scope(|sc| {
         let hs: Vec<_> = set.iter().enumerate().map(|(i, d)| sc.spawn(move || prepare_phone(d, i, udp))).collect();
         hs.into_iter().map(|h| h.join().ok().flatten()).collect()
     });
@@ -1008,9 +1027,14 @@ fn connect_pool(st: &AppState, cfg: &Settings, set: Vec<Dev>) -> Result<ConnectI
     let mut backends: Vec<pool::Backend> = Vec::new();
     let mut udp_any = false;
     let mut phone_outdated = false;
+    let mut baseline = StatsAcc::default();
     for r in results.into_iter().flatten() {
         udp_any |= r.1;
-        phone_outdated |= r.2;
+        if let Some(stats) = r.2 {
+            baseline.ports.insert(r.0.socks, stats);
+        } else {
+            phone_outdated = true;
+        }
         backends.push(r.0);
     }
     if backends.is_empty() {
@@ -1019,34 +1043,16 @@ fn connect_pool(st: &AppState, cfg: &Settings, set: Vec<Dev>) -> Result<ConnectI
     let pool = pool::Pool::new(backends, cfg.pool_sticky);
     *POOL.lock().unwrap() = Some(pool.clone());
 
+    geo_protect(st)?;
     let child = start_split(st, cfg, pool)?;
-    *st.tunnel.lock().unwrap() = Some(child);
-    st.expected.store(true, Ordering::SeqCst);
-
-    if cfg.split_mode == 3 && !cfg.blocked_apps.is_empty() {
-        winfw::block_apps(&cfg.blocked_apps);
-    }
-
-    let mut ip = None;
-    for _ in 0..4 {
-        ip = fetch_ip_via_proxy();
-        if ip.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(700));
-    }
-    let (country, country_code) = match if ip.is_some() { fetch_country_via_proxy() } else { None } {
-        Some((n, c)) => (Some(n), Some(c)),
-        None => (None, None),
-    };
-    let _ = geo_apply(st);
-    usage::new_session();
+    let (info, notes) = activate_tunnel(st, cfg, child, baseline)?;
     Ok(ConnectInfo {
         phone_outdated,
         pc_outdated: false,
-        ip,
-        country,
-        country_code,
+        ip: info.ip,
+        country: info.country,
+        country_code: info.code,
+        notes,
         udp: if cfg.udp { Some(udp_any) } else { None },
     })
 }
@@ -1056,13 +1062,18 @@ fn connect_pool(st: &AppState, cfg: &Settings, set: Vec<Dev>) -> Result<ConnectI
 fn phone_disable(serial: &str) {
     let Some(p) = current_pool() else { return };
     let Some(b) = p.get(serial) else { return };
+    if b.usable() && p.alive_count() <= 1 { return; }
     b.enabled.store(false, Ordering::SeqCst);
     p.drop_pins_to(serial);
     p.kill_flows_of(serial);
     let _ = adb_on(serial, &["shell", "am", "broadcast", "-n", &format!("{PKG}/.StopReceiver"), "-a", &format!("{PKG}.STOP")]);
-    for port in [b.socks, b.gw] {
-        let _ = adb_on(serial, &["forward", "--remove", &format!("tcp:{port}")]);
-    }
+    clear_forwards(Some(serial));
+}
+
+// A failed parallel preparation leaves a hole. Pool indices are not port numbers.
+fn available_slot(p: &pool::Pool) -> Option<usize> {
+    let phones = p.list();
+    (0..8).find(|i| phones.iter().all(|b| b.socks != POOL_SOCKS_BASE + *i as u16))
 }
 
 /// Bring a switched-off phone back, or add a phone that was plugged in after the connection began.
@@ -1076,7 +1087,7 @@ fn phone_enable(serial: &str, udp: bool) -> Result<(), String> {
     };
     match p.get(serial) {
         Some(b) => {
-            let idx = p.index_of(&b).unwrap_or(0);
+            let idx = usize::from(b.socks - POOL_SOCKS_BASE);
             let Some((nb, udp_ok, _)) = prepare_phone(&d, idx, udp) else {
                 return Err("گوشی آماده نشد؛ اپ ShareNet نصب و USB debugging روشن باشه".into());
             };
@@ -1089,7 +1100,8 @@ fn phone_enable(serial: &str, udp: bool) -> Result<(), String> {
             if p.len() >= 8 {
                 return Err("حداکثر ۸ تا گوشی با هم کار می‌کنن".into());
             }
-            let Some((nb, _, _)) = prepare_phone(&d, p.len(), udp) else {
+            let idx = available_slot(&p).ok_or("پورت آزاد برای گوشی پیدا نشد")?;
+            let Some((nb, _, _)) = prepare_phone(&d, idx, udp) else {
                 return Err("گوشی آماده نشد؛ اپ ShareNet نصب و USB debugging روشن باشه".into());
             };
             p.add(nb);
@@ -1098,27 +1110,49 @@ fn phone_enable(serial: &str, udp: bool) -> Result<(), String> {
     }
 }
 
+fn release_kill_switch(st: &AppState) -> bool {
+    if !st.killed.load(Ordering::SeqCst) { return true; }
+    if !winfw::killswitch_off() && winfw::killswitch_active() { return false; }
+    st.killed.store(false, Ordering::SeqCst);
+    true
+}
+
+// Keep any previous kill-switch rule until the replacement tunnel has actually started.
+fn activate_tunnel(st: &AppState, cfg: &Settings, child: Child, baseline: StatsAcc) -> Result<(NetworkInfo, Vec<String>), String> {
+    *st.baseline.lock().unwrap() = Some(baseline);
+    *st.tunnel.lock().unwrap() = Some(child);
+    if cfg.split_mode == 3 && !cfg.blocked_apps.is_empty() {
+        winfw::block_apps(&cfg.blocked_apps);
+    }
+    if !release_kill_switch(st) {
+        return Err("باز کردن اینترنت از فایروال انجام نشد".into());
+    }
+    st.expected.store(true, Ordering::SeqCst);
+    // Ordinary connections are ready now. Only country mode needs the result during setup.
+    let info = if cfg.geo_mode { network_info() } else { NetworkInfo::default() };
+    let notes = geo_apply(st, &info);
+    usage::new_session();
+    Ok((info, notes))
+}
+
 fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
     kill_tunnel(st);
     st.expected.store(false, Ordering::SeqCst);
 
+    st.missing.store(0, Ordering::SeqCst);
+    st.proxy_missing.store(0, Ordering::SeqCst);
     let mut cfg = st.settings.lock().unwrap().clone();
     if cfg.geo_mode {
         cfg.split_mode = 0; // a program that bypasses the phone would show the real country
     }
-    if cfg.cap_mb > 0 && cfg.used_bytes >= cfg.cap_mb * 1_048_576 {
+    if cfg.cap_mb > 0 && cfg.used_bytes >= cfg.cap_mb.saturating_mul(1_048_576) {
         return Err("سقف حجم تموم شده؛ از «تنظیمات» مصرف رو صفر کن یا سقف رو بیشتر کن".into());
     }
     let split = matches!(cfg.split_mode, 1 | 2);
     if split && cfg.blocked_apps.is_empty() {
         return Err("حالت Split tunneling روشنه ولی لیست برنامه‌ها خالیه. از «تنظیمات» برنامه اضافه کن".into());
     }
-    // a kill switch left over from an earlier drop would block the new tunnel as well
-    if st.killed.swap(false, Ordering::SeqCst) {
-        winfw::killswitch_off();
-    }
-
-    let (ds, _, _) = device_status(false);
+    let (ds, _, ready) = device_status(false);
     match ds.as_str() {
         "unauthorized" => return Err("روی گوشی پیام «Allow USB debugging» را تایید کنید".into()),
         "ready" => {}
@@ -1127,7 +1161,6 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
 
     // several phones switched on in the picker: connect them all and spread the traffic
     {
-        let (_, _, ready) = device_status(false);
         let set = chosen_set(&ready);
         if set.len() >= 2 || (cfg.app_monitor && !set.is_empty()) {
             if !cfg.app_monitor || set.len() >= 2 || find_tool("sing-box.exe").is_ok() {
@@ -1140,10 +1173,9 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
         return Err("اپ ShareNet روی گوشی نصب نیست. دکمه «نصب روی گوشی» را بزنید".into());
     }
 
-    adb(&["forward", &format!("tcp:{PORT}"), &format!("tcp:{PORT}")])?;
-    if cfg.udp {
-        let _ = adb(&["forward", &format!("tcp:{UDP_PORT}"), &format!("tcp:{UDP_PORT}")]);
-    }
+    let serial = SELECTED.lock().unwrap().clone().ok_or("گوشی پیدا نشد")?;
+    forward(&serial, PORT, PORT)?;
+    let udp_forwarded = cfg.udp && forward(&serial, UDP_PORT, UDP_PORT).is_ok();
 
     if !launch_and_wait_proxy(15) {
         return Err("پروکسی روی گوشی بالا نیامد. اپ را روی گوشی باز کنید و «شروع» را بزنید".into());
@@ -1155,12 +1187,15 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
     // newer phone app -> tell the user to update Windows.
     let pc_ver = env!("CARGO_PKG_VERSION");
     let ph_ver = phone_version();
-    let phone_outdated = fetch_stats().is_none() || ph_ver.as_deref().map(|v| newer(pc_ver, v)).unwrap_or(false);
+    let mut baseline = StatsAcc::default();
+    let stats = fetch_stats();
+    if let Some(initial) = stats { baseline.ports.insert(PORT, initial); }
+    let phone_outdated = stats.is_none() || ph_ver.as_deref().map(|v| newer(pc_ver, v)).unwrap_or(false);
     let pc_outdated = ph_ver.as_deref().map(|v| newer(v, pc_ver)).unwrap_or(false);
 
     // UDP needs the new phone app; an old one simply has nothing listening on the UDP port.
     let mut udp_ok = false;
-    if cfg.udp {
+    if udp_forwarded {
         for _ in 0..6 {
             if udpgw_probe() {
                 udp_ok = true;
@@ -1170,8 +1205,10 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
         }
     }
 
+    geo_protect(st)?;
     let child = if split {
-        start_split(st, &cfg, pool::Pool::single(PORT, UDP_PORT))?
+        let backend = pool::Backend::new(&serial, "", PORT, UDP_PORT, udp_ok);
+        start_split(st, &cfg, pool::Pool::new(vec![backend], false))?
     } else {
         let t2p = find_tool("tun2proxy-bin.exe")?;
         let mut child = spawn_tunnel(&t2p, udp_ok)?;
@@ -1191,33 +1228,14 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
         }
         child
     };
-    *st.tunnel.lock().unwrap() = Some(child);
-    st.expected.store(true, Ordering::SeqCst);
-
-    if cfg.split_mode == 3 && !cfg.blocked_apps.is_empty() {
-        winfw::block_apps(&cfg.blocked_apps);
-    }
-
-    let mut ip = None;
-    for _ in 0..4 {
-        ip = fetch_ip_via_proxy();
-        if ip.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(700));
-    }
-    let (country, country_code) = match if ip.is_some() { fetch_country_via_proxy() } else { None } {
-        Some((n, c)) => (Some(n), Some(c)),
-        None => (None, None),
-    };
-    let _ = geo_apply(st);
-    usage::new_session();
+    let (info, notes) = activate_tunnel(st, &cfg, child, baseline)?;
     Ok(ConnectInfo {
         phone_outdated,
         pc_outdated,
-        ip,
-        country,
-        country_code,
+        ip: info.ip,
+        country: info.country,
+        country_code: info.code,
+        notes,
         udp: if cfg.udp { Some(udp_ok) } else { None },
     })
 }
@@ -1244,17 +1262,19 @@ fn stop_phone() {
 /// The user (or a limit) ends the connection on purpose: nothing may stay blocked afterwards,
 /// not even by the kill switch.
 fn full_disconnect(st: &AppState) {
+    let _guard = st.operation.lock().unwrap();
     dl::pause_all();
     usage::save(); // write the statistics down before anything is torn down
-    st.expected.store(false, Ordering::SeqCst);
+    let was_connected = st.expected.swap(false, Ordering::SeqCst);
     kill_tunnel(st);
-    stop_phone();
-    remove_forwards();
-    winfw::unblock_apps();
-    if st.killed.swap(false, Ordering::SeqCst) {
-        winfw::killswitch_off();
+    if was_connected {
+        stop_phone();
+        remove_forwards();
     }
+    winfw::unblock_apps();
+    release_kill_switch(st);
     geo_restore(st);
+    settings::save(&st.settings.lock().unwrap());
 }
 
 /// Is the app running with administrator rights? (`fltmc` only works for admins.)
@@ -1298,7 +1318,7 @@ fn restart_as_admin(st: &AppState) -> Result<(), String> {
 fn kill_own(names: &[&str]) {
     let Ok(exe) = std::env::current_exe() else { return };
     let Some(dir) = exe.parent() else { return };
-    let dir = dir.display().to_string().replace('\'', "''");
+    let dir = format!(r"{}\", dir.display()).replace('\'', "''");
     let list = names.iter().map(|n| format!("'{n}'")).collect::<Vec<_>>().join(",");
     let script = format!(
         "Get-Process -Name {list} -ErrorAction SilentlyContinue | \
@@ -1335,9 +1355,8 @@ fn show_progress(weak: &Weak<MainWindow>, text: String, progress: f32) {
 }
 
 /// SHA-256 of a file as lowercase hex.
-fn sha256_file(p: &Path) -> Result<String, String> {
+fn sha256_file(mut f: &std::fs::File) -> Result<String, String> {
     use sha2::{Digest, Sha256};
-    let mut f = std::fs::File::open(p).map_err(|e| e.to_string())?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -1350,11 +1369,30 @@ fn sha256_file(p: &Path) -> Result<String, String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+const INSTALLER: &str = "ShareNet-Windows-Setup.exe";
+const MAX_INSTALLER: u64 = 256 * 1024 * 1024;
+
+fn valid_update(url: &str, digest: &str) -> bool {
+    let Some(tag) = url.strip_prefix(&format!("https://github.com/{REPO}/releases/download/"))
+        .and_then(|path| path.strip_suffix(&format!("/{INSTALLER}"))) else { return false };
+    let parts: Vec<_> = tag.strip_prefix('v').unwrap_or(tag).split('.').collect();
+    (2..=4).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && digest.strip_prefix("sha256:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+struct PendingInstaller(PathBuf);
+
+impl Drop for PendingInstaller {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Download the new installer to %TEMP% (with a live percentage), launch it and quit so it can
 /// replace the files.
 fn download_and_run_update(st: &AppState, weak: &Weak<MainWindow>, url: &str, digest: &str) -> Result<(), String> {
     use std::io::{Read, Write};
-    if !url.starts_with("https://github.com/imhamiddev/") {
+    if !valid_update(url, digest) {
         return Err("آدرس به‌روزرسانی معتبر نیست".into());
     }
     // not a fixed, guessable name: other programs must not be able to pre-place or swap the file
@@ -1364,10 +1402,9 @@ fn download_and_run_update(st: &AppState, weak: &Weak<MainWindow>, url: &str, di
         .unwrap_or(0);
     let tag = format!("{}-{nonce:x}", std::process::id());
     let dest = std::env::temp_dir().join(format!("ShareNet-Setup-{tag}.exe"));
-    let part = std::env::temp_dir().join(format!("ShareNet-Setup-{tag}.exe.part"));
-    let _ = std::fs::remove_file(&dest);
     let resp = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(30))
         .build()
         .get(url)
         .set("User-Agent", "ShareNet-Updater")
@@ -1377,11 +1414,16 @@ fn download_and_run_update(st: &AppState, weak: &Weak<MainWindow>, url: &str, di
         .header("Content-Length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    if total > MAX_INSTALLER || resp.status() != 200 || !resp.get_url().starts_with("https://") {
+        return Err("پاسخ سرور به‌روزرسانی معتبر نیست".into());
+    }
     let mut reader = resp.into_reader();
     let mut done: u64 = 0;
     let mut last_pct: i32 = -1;
+    let file = std::fs::File::create_new(&dest).map_err(|e| e.to_string())?;
+    let _cleanup = PendingInstaller(dest.clone());
     {
-        let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        let mut file = file;
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = reader
@@ -1390,6 +1432,7 @@ fn download_and_run_update(st: &AppState, weak: &Weak<MainWindow>, url: &str, di
             if n == 0 {
                 break;
             }
+            if done + n as u64 > MAX_INSTALLER { return Err("فایل به‌روزرسانی بیش از حد بزرگه".into()); }
             file.write_all(&buf[..n])
                 .map_err(|e| format!("ذخیره فایل ناموفق بود: {e}"))?;
             done += n as u64;
@@ -1407,20 +1450,26 @@ fn download_and_run_update(st: &AppState, weak: &Weak<MainWindow>, url: &str, di
                 }
             }
         }
-        file.flush().ok();
+        file.sync_all().map_err(|e| e.to_string())?;
     }
     if total > 0 && done != total {
-        let _ = std::fs::remove_file(&part);
         return Err("دانلود کامل نشد، دوباره امتحان کن".into());
     }
     // the installer runs with administrator rights: only run exactly what GitHub published
     let want = digest.trim().trim_start_matches("sha256:").to_lowercase();
-    let got = sha256_file(&part).unwrap_or_default();
+    // Keep this handle through CreateProcess. On Windows deny writes and renames during verification.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(1); // FILE_SHARE_READ
+    }
+    let verified = options.open(&dest).map_err(|e| e.to_string())?;
+    let got = sha256_file(&verified)?;
     if want.is_empty() || got != want {
-        let _ = std::fs::remove_file(&part);
         return Err("فایل دانلودشده با فایل اصلی نمی‌خونه (هش اشتباهه)؛ برای امنیت نصبش نکردم".into());
     }
-    std::fs::rename(&part, &dest).map_err(|e| format!("ذخیره فایل ناموفق بود: {e}"))?;
     show_progress(weak, "دارم نصب‌کننده رو باز می‌کنم…".into(), 1.0);
     full_disconnect(st);
     kill_helpers();
@@ -1478,7 +1527,7 @@ fn check_update(weak: Weak<MainWindow>, sh: Arc<Shared>) {
         let Some(asset) = rel
             .assets
             .iter()
-            .find(|a| a.name.to_lowercase().ends_with(".exe"))
+            .find(|a| a.name == INSTALLER && a.browser_download_url == format!("https://github.com/{REPO}/releases/download/{}/{INSTALLER}", rel.tag_name))
         else {
             return;
         };
@@ -1486,7 +1535,7 @@ fn check_update(weak: Weak<MainWindow>, sh: Arc<Shared>) {
             return;
         }
         // without a published SHA-256 we cannot verify the installer, so we do not offer it
-        let Some(digest) = asset.digest.clone().filter(|d| d.starts_with("sha256:")) else {
+        let Some(digest) = asset.digest.clone().filter(|d| valid_update(&asset.browser_download_url, d)) else {
             return;
         };
         *sh.update_digest.lock().unwrap() = Some(digest);
@@ -1585,7 +1634,7 @@ fn run_diagnostics(sh: &Shared) -> Vec<DiagRow> {
     }
 
     if connected {
-        if socks_probe() {
+        if socks_probe_port(primary_port()) {
             rows.push(row(0, "پروکسی روی گوشی جواب می‌ده", ""));
         } else {
             rows.push(row(2, "پروکسی روی گوشی جواب نمی‌ده", "اشتراک روی گوشی خاموش شده؛ یه بار قطع و دوباره وصل کن"));
@@ -1603,7 +1652,7 @@ fn run_diagnostics(sh: &Shared) -> Vec<DiagRow> {
         } else {
             rows.push(row(1, "UDP توی تنظیمات خاموشه", "بازی آنلاین و تماس تصویری ممکنه کار نکنه"));
         }
-        match fetch_ip_via_proxy() {
+        match network_info().ip {
             Some(ip) => rows.push(row(0, format!("اینترنت از مسیر گوشی کار می‌کنه ({ip})"), "")),
             None => rows.push(row(
                 2,
@@ -1902,6 +1951,12 @@ fn render(ui: &MainWindow) {
         );
     }
     if !c {
+        if ui.get_ip_busy() || ui.get_ip_visible() {
+            ui.set_ip_request(ui.get_ip_request().wrapping_add(1));
+        }
+        ui.set_ip_busy(false);
+        ui.set_down_text("0 B/s".into());
+        ui.set_up_text("0 B/s".into());
         ui.set_ip_visible(false);
         ui.set_ip_country("".into());
         ui.set_has_flag(false);
@@ -1977,7 +2032,7 @@ fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
 
     // a phone is "on" when it takes part in the next (or the current) connection
     let in_use: Vec<String> = match current_pool() {
-        Some(p) => p.list().iter().map(|b| b.serial.clone()).collect(),
+        Some(p) => p.list().iter().filter(|b| b.enabled.load(Ordering::SeqCst)).map(|b| b.serial.clone()).collect(),
         None => chosen_set(&s.devices).into_iter().map(|d| d.serial).collect(),
     };
     let chips: Vec<DeviceItem> = s
@@ -1985,7 +2040,7 @@ fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
         .iter()
         .map(|d| DeviceItem { name: d.name.clone().into(), selected: in_use.contains(&d.serial) })
         .collect();
-    ui.set_devices(ModelRc::new(VecModel::from(chips)));
+    sync_model(ui.get_devices(), chips);
 
     if s.dropped {
         let mut msg = match s.dropped_reason.as_str() {
@@ -1996,6 +2051,8 @@ fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
         .to_string();
         if s.kill_active {
             msg.push_str(" — کیل سویچ اینترنت PC رو بست");
+        } else if sh.st.settings.lock().unwrap().kill_switch {
+            msg.push_str(" — فایروال نتونست اینترنت رو ببنده");
         }
         show_msg(ui, &msg, true);
     }
@@ -2014,7 +2071,7 @@ fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
         ui.set_phone_text(
             match &s.device {
                 _ if s.pool_size > 1 => format!("وصله: {} گوشی با هم", s.pool_size),
-                Some(d) => format!("وصله: {d}"),
+                Some(d) => d.clone(),
                 None => "وصله".to_string(),
             }
             .into(),
@@ -2034,22 +2091,6 @@ fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
 /// Where the chosen theme ("dark" / "light") is remembered.
 fn theme_file() -> Option<PathBuf> {
     Some(settings::data_dir()?.join("theme.txt"))
-}
-
-/// Windows "apps use dark mode" setting.
-fn system_dark() -> bool {
-    let mut c = Command::new("reg");
-    c.args([
-        "query",
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-        "/v",
-        "AppsUseLightTheme",
-    ]);
-    hide(&mut c);
-    match c.output() {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).trim_end().ends_with("0x0"),
-        Err(_) => false,
-    }
 }
 
 fn initial_dark() -> bool {
@@ -2168,11 +2209,13 @@ fn pick_programs() -> Vec<String> {
     Vec::new()
 }
 
+#[cfg(windows)]
 fn env_dir(var: &str, rest: &str) -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os(var)?).join(rest))
 }
 
 /// Every .lnk below `dir` (a few levels deep is plenty for the Start menu).
+#[cfg(windows)]
 fn collect_lnks(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -2192,6 +2235,7 @@ fn collect_lnks(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 }
 
 /// `reg query` output -> the .exe paths found in its values.
+#[cfg(windows)]
 fn exes_from_reg(args: &[&str]) -> Vec<String> {
     let mut c = Command::new("reg");
     hide(&mut c);
@@ -2280,10 +2324,12 @@ fn running_programs() -> Vec<String> {
     Vec::new()
 }
 
+#[cfg(windows)]
 fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND);
     let mut reader = dec.read_info().ok()?;
+    if reader.info().width > 1024 || reader.info().height > 1024 { return None; }
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let data = &buf[..info.buffer_size()];
@@ -2480,25 +2526,28 @@ fn start_pick_load(weak: Weak<MainWindow>, sh: Arc<Shared>) {
 }
 
 /// Re-read the public IP (and country) through the phone and show it.
-fn refresh_ip(weak: Weak<MainWindow>) {
-    let ip = fetch_ip_via_proxy();
-    let (country, cc) = match if ip.is_some() { fetch_country_via_proxy() } else { None } {
-        Some((n, c)) => (n, c),
-        None => (String::new(), String::new()),
-    };
+fn refresh_ip(weak: Weak<MainWindow>, request: i32) {
+    let info = network_info();
+    let ip = info.ip;
+    let country = info.country.unwrap_or_default();
+    let cc = info.code.unwrap_or_default();
     let _ = weak.upgrade_in_event_loop(move |ui| {
-        if !ui.get_connected() {
+        if !ui.get_connected() || ui.get_ip_request() != request {
             return;
         }
+        ui.set_ip_busy(false);
         if let Some(ip) = ip {
             ui.set_ip_text(ip.into());
             ui.set_ip_country(country.into());
             ui.set_ip_visible(true);
             if !cc.is_empty() {
-                show_flag(ui.as_weak(), cc);
+                show_flag(ui.as_weak(), cc, request);
             } else {
                 ui.set_has_flag(false);
             }
+        } else {
+            ui.set_ip_visible(false);
+            ui.set_has_flag(false);
         }
     });
 }
@@ -2670,11 +2719,18 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
                     warned = false;
                 }
                 if dirty {
-                    let snap = sh.st.settings.lock().unwrap().clone();
-                    settings::save(&snap);
+                    settings::save(&sh.st.settings.lock().unwrap());
                     dirty = false;
                 }
                 continue;
+            }
+            if let Some(initial) = sh.st.baseline.lock().unwrap().take() {
+                acc = initial;
+                last = None;
+                last_ip = Instant::now();
+                last_tick = None;
+                sec_acc = 0.0;
+                warned = false;
             }
             // connected time (whole seconds, the remainder carries over)
             let tick = Instant::now();
@@ -2687,36 +2743,37 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
             let whole = sec_acc.floor();
             sec_acc -= whole;
             usage::add(0, 0, whole as u64);
-            let Some(p) = acc.sample() else { continue };
+            let Some((up, down)) = acc.sample() else { continue };
+            if !sh.st.expected.load(Ordering::SeqCst) || sh.busy.load(Ordering::SeqCst) { continue; }
             let now = Instant::now();
             let (du, dd, up_rate, down_rate) = match last {
-                Some((t, u, d)) if p.up >= u && p.down >= d => {
+                Some((t, u, d)) if up >= u && down >= d => {
                     let dt = now.duration_since(t).as_secs_f64().max(0.2);
-                    (p.up - u, p.down - d, (p.up - u) as f64 / dt, (p.down - d) as f64 / dt)
+                    (up - u, down - d, (up - u) as f64 / dt, (down - d) as f64 / dt)
                 }
                 // first sample of this connection (or the phone counters restarted)
-                _ => (p.up, p.down, 0.0, 0.0),
+                _ => (up, down, 0.0, 0.0),
             };
-            last = Some((now, p.up, p.down));
+            last = Some((now, up, down));
 
             let snap = {
                 let mut g = sh.st.settings.lock().unwrap();
-                if du + dd > 0 {
-                    g.used_bytes = g.used_bytes.saturating_add(du + dd);
+                if du != 0 || dd != 0 {
+                    g.used_bytes = g.used_bytes.saturating_add(du.saturating_add(dd));
                     usage::add(du, dd, 0);
                     dirty = true;
                 }
                 g.clone()
             };
             if dirty && last_save.elapsed() >= Duration::from_secs(5) {
-                settings::save(&snap);
+                settings::save(&sh.st.settings.lock().unwrap());
                 dirty = false;
                 last_save = now;
             }
 
-            let cap = snap.cap_mb * 1_048_576;
+            let cap = snap.cap_mb.saturating_mul(1_048_576);
             let over = cap > 0 && snap.used_bytes >= cap;
-            let near = cap > 0 && !over && snap.used_bytes * 10 >= cap * 8;
+            let near = cap > 0 && !over && snap.used_bytes >= cap - cap / 5;
             if !near && !over {
                 warned = false;
             }
@@ -2727,9 +2784,8 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
 
             if over {
                 // the cap is reached: end the connection like a normal disconnect
-                sh.busy.store(true, Ordering::SeqCst);
+                if sh.busy.swap(true, Ordering::SeqCst) { continue; }
                 full_disconnect(&sh.st);
-                settings::save(&snap);
                 dirty = false;
                 last = None;
                 warned = false;
@@ -2748,7 +2804,7 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
 
             let down_t = fmt_rate(down_rate);
             let up_t = fmt_rate(up_rate);
-            let used_t = fmt_bytes(p.up + p.down);
+            let used_t = fmt_bytes(up.saturating_add(down));
             let usage_t = usage_label(&snap);
             let warn_text = if warn_now {
                 Some(format!("۸۰٪ از سقف حجمت مصرف شد ({})", usage_t))
@@ -2756,7 +2812,6 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
                 None
             };
             usage::save_throttled();
-            let stats_now = stats_ui();
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 if !ui.get_connected() {
                     return;
@@ -2765,32 +2820,26 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
                 ui.set_up_text(up_t.into());
                 ui.set_used_text(used_t.into());
                 ui.set_usage_text(usage_t.into());
-                apply_stats(&ui, stats_now);
+                if ui.get_view() == 5 { apply_stats(&ui, stats_ui()); }
                 if let Some(t) = warn_text {
                     show_msg(&ui, &t, true);
                 }
             });
 
-            if last_ip.elapsed() >= Duration::from_secs(30) && !sh.ip_busy.swap(true, Ordering::SeqCst) {
+            if last_ip.elapsed() >= Duration::from_secs(60) {
                 last_ip = now;
-                let weak2 = weak.clone();
-                let sh2 = sh.clone();
-                std::thread::spawn(move || {
-                    refresh_ip(weak2);
-                    sh2.ip_busy.store(false, Ordering::SeqCst);
-                });
+                let _ = weak.upgrade_in_event_loop(|ui| ui.invoke_ip_refresh());
             }
         }
     });
 }
 
 fn main() {
-    cleanup_stale();
-
     let admin = is_admin();
+    if admin { cleanup_stale(); }
     let mut cfg = settings::load();
     // the app was killed while the country mode was on: put everything back
-    if geo::dirty(&cfg) {
+    if admin && geo::dirty(&cfg) {
         tz::restore(&mut cfg);
         geo::restore(&mut cfg);
         cfg.geo_active = false;
@@ -2800,6 +2849,8 @@ fn main() {
 
     let sh = Arc::new(Shared {
         st: AppState {
+            operation: Mutex::new(()),
+            baseline: Mutex::new(None),
             tunnel: Mutex::new(None),
             relay: Mutex::new(None),
             missing: AtomicU32::new(0),
@@ -2813,7 +2864,6 @@ fn main() {
         update_url: Mutex::new(None),
         update_digest: Mutex::new(None),
         devs: Mutex::new(Vec::new()),
-        ip_busy: AtomicBool::new(false),
         diag_busy: AtomicBool::new(false),
         last_report: Mutex::new(String::new()),
         pick_all: Mutex::new(Vec::new()),
@@ -2880,7 +2930,7 @@ fn main() {
                     tray::TrayAction::Quit => {
                         let sh = sh.clone();
                         std::thread::spawn(move || {
-                            full_disconnect(&sh.st);
+                            if sh.admin { full_disconnect(&sh.st); }
                             std::process::exit(0);
                         });
                     }
@@ -2902,7 +2952,7 @@ fn main() {
         let sh = sh.clone();
         move || {
             let ui = weak.unwrap();
-            if sh.busy.load(Ordering::SeqCst) {
+            if !sh.admin || sh.busy.load(Ordering::SeqCst) {
                 return;
             }
             show_msg(&ui, "", false);
@@ -2914,7 +2964,7 @@ fn main() {
                     full_disconnect(&sh2.st);
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         ui.set_connected(false);
-                        ui.set_kill_active(false);
+                        ui.set_kill_active(sh2.st.killed.load(Ordering::SeqCst));
                         set_busy(&sh2, &ui, false, "");
                         render(&ui);
                     });
@@ -2926,7 +2976,7 @@ fn main() {
                     let _ = weak.upgrade_in_event_loop(move |ui| {
                         match res {
                             Ok(info) => {
-                                let ConnectInfo { phone_outdated, pc_outdated, ip, country, country_code, udp } = info;
+                                let ConnectInfo { notes, phone_outdated, pc_outdated, ip, country, country_code, udp } = info;
                                 ui.set_connected(true);
                                 ui.set_phone_outdated(phone_outdated);
                                 ui.set_kill_active(false);
@@ -2938,11 +2988,15 @@ fn main() {
                                     ui.set_ip_country(country.unwrap_or_default().into());
                                     ui.set_ip_visible(true);
                                     match country_code {
-                                        Some(cc) if !cc.is_empty() => show_flag(ui.as_weak(), cc),
+                                        Some(cc) if !cc.is_empty() => show_flag(ui.as_weak(), cc, ui.get_ip_request()),
                                         _ => ui.set_has_flag(false),
                                     }
+                                } else {
+                                    ui.invoke_ip_refresh();
                                 }
-                                if pc_outdated {
+                                if !notes.is_empty() {
+                                    show_msg(&ui, &notes.join(" — "), true);
+                                } else if pc_outdated {
                                     show_msg(&ui, "نسخه اپ گوشی از نسخه ویندوز جدیدتره؛ برنامه ویندوز رو هم به آخرین نسخه آپدیت کن", true);
                                 } else if udp == Some(false) && !phone_outdated {
                                     show_msg(&ui, "وصل شدی ولی UDP کار نمی‌کنه. از «تشخیص مشکل» نگاه کن", true);
@@ -3129,15 +3183,13 @@ fn main() {
         let weak = ui.as_weak();
         let sh = sh.clone();
         move || {
-            if sh.ip_busy.swap(true, Ordering::SeqCst) {
-                return;
-            }
+            let Some(ui) = weak.upgrade() else { return };
+            if !sh.st.expected.load(Ordering::SeqCst) || !ui.get_connected() || ui.get_ip_busy() { return; }
+            let request = ui.get_ip_request().wrapping_add(1);
+            ui.set_ip_request(request);
+            ui.set_ip_busy(true);
             let weak = weak.clone();
-            let sh = sh.clone();
-            std::thread::spawn(move || {
-                refresh_ip(weak);
-                sh.ip_busy.store(false, Ordering::SeqCst);
-            });
+            std::thread::spawn(move || refresh_ip(weak, request));
         }
     });
 
@@ -3201,6 +3253,7 @@ fn main() {
     });
 
     // ---- back from diagnostics / settings
+    ui.set_devices(ModelRc::new(VecModel::from(Vec::<DeviceItem>::new())));
     ui.set_phones(ModelRc::new(VecModel::from(Vec::<PhoneItem>::new())));
     ui.set_phone_apps(ModelRc::new(VecModel::from(Vec::<PhoneApp>::new())));
     ui.on_open_phones(|| {});
@@ -3211,7 +3264,11 @@ fn main() {
             let serial = serial.to_string();
             let ui = weak.unwrap();
             if ui.get_connected() {
-                std::thread::spawn(move || phone_disable(&serial));
+                let sh = sh.clone();
+                std::thread::spawn(move || {
+                    let _guard = sh.st.operation.lock().unwrap();
+                    phone_disable(&serial);
+                });
                 return;
             }
             // not connected: this phone is left out of the next connection (one always stays in)
@@ -3239,8 +3296,12 @@ fn main() {
             ui.set_phones_note("دارم گوشی رو آماده می‌کنم، چند ثانیه صبر کن…".into());
             let weak = weak.clone();
             let udp = sh.st.settings.lock().unwrap().udp;
+            let sh = sh.clone();
             std::thread::spawn(move || {
-                let res = phone_enable(&serial, udp);
+                let res = {
+                    let _guard = sh.st.operation.lock().unwrap();
+                    phone_enable(&serial, udp)
+                };
                 PHONE_BUSY.store(false, Ordering::SeqCst);
                 let _ = weak.upgrade_in_event_loop(move |ui| match res {
                     Ok(()) => ui.set_phones_note("".into()),
@@ -3488,12 +3549,24 @@ fn main() {
                 let sh = sh.clone();
                 std::thread::spawn(move || {
                     let msg = if v {
-                        let mut n = geo_apply(&sh.st);
+                        let _guard = sh.st.operation.lock().unwrap();
+                        if !sh.st.expected.load(Ordering::SeqCst) { return; }
+                        if let Err(e) = geo_protect(&sh.st) {
+                            let snap = update_settings(&sh, |s| s.geo_mode = false);
+                            let _ = weak.upgrade_in_event_loop(move |ui| {
+                                sync_settings_ui(&ui, &snap);
+                                show_msg(&ui, &e, false);
+                            });
+                            return;
+                        }
+                        let mut n = geo_apply(&sh.st, &network_info());
                         n.push("مرورگرهای بازشده رو یه بار ببند و دوباره باز کن".to_string());
                         n.push("ساعت و فرمت‌ها از اتصال بعدی برنامه‌ها اعمال می‌شن".to_string());
                         n.truncate(2);
                         n.join(" — ")
                     } else {
+                        let _guard = sh.st.operation.lock().unwrap();
+                        if sh.st.settings.lock().unwrap().geo_mode { return; }
                         geo_restore(&sh.st);
                         String::new()
                     };
@@ -3696,11 +3769,12 @@ fn main() {
             let weak = weak.clone();
             let sh = sh.clone();
             std::thread::spawn(move || {
-                winfw::killswitch_off();
-                sh.st.killed.store(false, Ordering::SeqCst);
+                let _guard = sh.st.operation.lock().unwrap();
+                let ok = release_kill_switch(&sh.st);
                 let _ = weak.upgrade_in_event_loop(move |ui| {
-                    ui.set_kill_active(false);
-                    show_msg(&ui, "اینترنت PC به حالت عادی برگشت", true);
+                    ui.set_kill_active(!ok);
+                    let msg = if ok { "اینترنت PC به حالت عادی برگشت" } else { "باز کردن اینترنت از فایروال انجام نشد" };
+                    show_msg(&ui, msg, ok);
                 });
             });
         }
@@ -3751,7 +3825,7 @@ fn main() {
             }
             let sh = sh.clone();
             std::thread::spawn(move || {
-                full_disconnect(&sh.st);
+                if sh.admin { full_disconnect(&sh.st); }
                 std::process::exit(0);
             });
         }
@@ -3787,5 +3861,5 @@ fn main() {
     // the event loop keeps running while the window is hidden in the tray
     let _ = ui.show();
     let _ = slint::run_event_loop_until_quit();
-    full_disconnect(&sh.st);
+    if sh.admin { full_disconnect(&sh.st); }
 }

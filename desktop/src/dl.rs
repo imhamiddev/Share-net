@@ -229,16 +229,21 @@ fn agent(port: u16) -> Option<ureq::Agent> {
 
 /// A file name that is safe on Windows.
 fn clean_name(raw: &str) -> String {
-    let mut n: String = raw
-        .chars()
-        .map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c) { '_' } else { c })
+    let mut n: String = raw.trim_matches([' ', '.']).chars()
+        .map(|c| if c.is_control() || "\\/:*?\"<>|".contains(c)
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { '_' } else { c })
+        .take(120)
         .collect();
-    n = n.trim().trim_matches('.').to_string();
-    if n.chars().count() > 120 {
-        n = n.chars().take(120).collect();
-    }
+    n.truncate(n.trim_end_matches([' ', '.']).len());
     if n.is_empty() {
-        n = "download.bin".to_string();
+        return "download.bin".into();
+    }
+    let stem = n.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"));
+    if matches!(stem.as_str(), "CON" | "NUL" | "PRN" | "AUX" | "CONIN$" | "CONOUT$")
+        || numbered.is_some_and(|v| v.chars().count() == 1 && "0123456789¹²³".contains(v))
+    {
+        n.insert(0, '_');
     }
     n
 }
@@ -249,7 +254,7 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(v) = s.get(i + 1..i + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -284,22 +289,54 @@ fn name_from(url: &str, disposition: Option<&str>) -> String {
     clean_name(&percent_decode(last))
 }
 
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
-    let p = dir.join(name);
-    if !p.exists() && !dir.join(format!("{name}.part")).exists() {
-        return p;
-    }
+// Reserve the partial file before returning the name, even if another worker chose it too.
+fn reserve_path(dir: &Path, name: &str) -> std::io::Result<(PathBuf, PathBuf, std::fs::File)> {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
-    for k in 1..1000 {
-        let q = dir.join(format!("{stem} ({k}){ext}"));
-        if !q.exists() && !dir.join(format!("{stem} ({k}){ext}.part")).exists() {
-            return q;
+    for k in 0..1000 {
+        let candidate = if k == 0 { name.to_owned() } else { format!("{stem} ({k}){ext}") };
+        let path = dir.join(&candidate);
+        if path.try_exists()? { continue; }
+        let part = dir.join(format!("{candidate}.part"));
+        match std::fs::File::create_new(&part) {
+            Ok(f) => return Ok((path, part, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
-    p
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+#[cfg(windows)]
+fn publish(part: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileW(from: *const u16, to: *const u16) -> i32;
+    }
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let (from, to) = (wide(part), wide(path));
+    // SAFETY: both UTF-16 paths are terminated and live through the call.
+    // MoveFileW fails if a file appeared at the destination during the download.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish(part: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(part, path)?;
+    std::fs::remove_file(part)
+}
+
+fn range_total(header: &str, from: u64, to: u64) -> Option<u64> {
+    let (unit, body) = header.trim().split_once(' ')?;
+    let (range, size) = body.split_once('/')?;
+    let total = size.parse::<u64>().ok()?;
+    (unit.eq_ignore_ascii_case("bytes") && range == format!("{from}-{to}") && to < total).then_some(total)
 }
 
 struct Probe {
@@ -315,8 +352,9 @@ struct Probe {
 fn probe(url: &str, ports: &[u16]) -> Result<Probe, String> {
     let mut last = String::from("به هیچ سروری وصل نشد");
     for &port in ports {
+        if !crate::socks_probe_port(port) { continue; }
         let Some(a) = agent(port) else { continue };
-        match a.get(url).set("Range", "bytes=0-0").call() {
+        match a.get(url).set("Accept-Encoding", "identity").set("Range", "bytes=0-0").call() {
             Ok(resp) => {
                 let status = resp.status();
                 let final_url = resp.get_url().to_string();
@@ -328,11 +366,11 @@ fn probe(url: &str, ports: &[u16]) -> Result<Probe, String> {
                     // Content-Range: bytes 0-0/12345
                     let total = resp
                         .header("Content-Range")
-                        .and_then(|v| v.rsplit('/').next())
-                        .and_then(|t| t.trim().parse::<u64>().ok())
-                        .unwrap_or(0);
+                        .and_then(|v| range_total(v, 0, 0))
+                        .ok_or("بازه‌ی فایل در پاسخ سرور درست نیست")?;
                     return Ok(Probe { url: final_url, total, ranges: total > 0, name, html });
                 }
+                if status != 200 { return Err("پاسخ سرور فایل کامل نیست".into()); }
                 let total = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
                 return Ok(Probe { url: final_url, total, ranges: false, name, html });
             }
@@ -509,10 +547,9 @@ pub fn schedule(phones: &[(String, u16)], mode: u8) {
 
 /// Start a download now through the given phones.
 pub fn start_job(job: &Arc<Job>, phones: Vec<(String, u16)>) {
+    if job.state.compare_exchange(QUEUED, STARTING, Ordering::SeqCst, Ordering::SeqCst).is_err() { return; }
     let list: Vec<Phone> = phones.into_iter().map(|(name, port)| Phone { name, port, bytes: AtomicU64::new(0) }).collect();
     *job.phones.lock().unwrap() = Arc::new(list);
-    job.pause.store(false, Ordering::SeqCst);
-    job.state.store(STARTING, Ordering::SeqCst);
     let j = job.clone();
     std::thread::spawn(move || run(j));
 }
@@ -521,7 +558,11 @@ pub fn start_job(job: &Arc<Job>, phones: Vec<(String, u16)>) {
 pub fn pause(id: u64) {
     if let Some(j) = find(id) {
         match j.state.load(Ordering::SeqCst) {
-            QUEUED => j.state.store(PAUSED, Ordering::SeqCst),
+            QUEUED => {
+                if j.state.compare_exchange(QUEUED, PAUSED, Ordering::SeqCst, Ordering::SeqCst).is_err() && j.is_active() {
+                    j.pause.store(true, Ordering::SeqCst);
+                }
+            }
             STARTING | RUNNING => j.pause.store(true, Ordering::SeqCst),
             _ => {}
         }
@@ -555,8 +596,7 @@ pub fn retry(id: u64) {
             j.error.lock().unwrap().clear();
             {
                 let mut m = j.meta.lock().unwrap();
-                m.prepared = false;
-                m.done_chunks.clear();
+                *m = Meta::default(); // refresh expiring redirects and the server's range support
             }
             j.state.store(QUEUED, Ordering::SeqCst);
             DIRTY.store(true, Ordering::SeqCst);
@@ -714,29 +754,37 @@ fn run(job: Arc<Job>) {
         job.category.store(cat, Ordering::SeqCst);
         let dir = target_dir(cat);
         let _ = std::fs::create_dir_all(&dir);
-        let final_path = unique_path(&dir, &name);
-        meta.part = PathBuf::from(format!("{}.part", final_path.display()));
-        *job.file_name.lock().unwrap() =
-            final_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        *job.path.lock().unwrap() = final_path;
         let total = job.total.load(Ordering::SeqCst);
-        if meta.ranges && total >= MIN_SPLIT {
-            let n = phones.len().max(1) as u64;
-            meta.chunk = (total / (n * 6)).clamp(1024 * 1024, 16 * 1024 * 1024);
-            let count = ((total + meta.chunk - 1) / meta.chunk) as usize;
-            meta.done_chunks = vec![false; count];
-        } else {
-            meta.done_chunks = Vec::new();
+        if meta.ranges && total > 16 * 1024u64.pow(4) {
+            job.fail("فایل برای دانلود چندبخشی بیش از حد بزرگه");
+            return;
         }
-        let f = match std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&meta.part) {
-            Ok(f) => f,
+        let (final_path, part, f) = match reserve_path(&dir, &clean_name(&name)) {
+            Ok(paths) => paths,
             Err(e) => {
                 job.fail(&format!("ساخت فایل ناموفق بود: {e}"));
                 return;
             }
         };
+        meta.part = part;
+        *job.file_name.lock().unwrap() =
+            final_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        *job.path.lock().unwrap() = final_path;
+        if meta.ranges && total >= MIN_SPLIT {
+            let n = phones.len().max(1) as u64;
+            meta.chunk = (total / (n * 6)).clamp(1024 * 1024, 16 * 1024 * 1024);
+            let count = total.div_ceil(meta.chunk) as usize;
+            meta.done_chunks = vec![false; count];
+        } else {
+            meta.done_chunks = Vec::new();
+        }
         if !meta.done_chunks.is_empty() {
-            let _ = f.set_len(total);
+            if let Err(e) = f.set_len(total) {
+                drop(f);
+                let _ = std::fs::remove_file(&meta.part);
+                job.fail(&format!("فضای فایل آماده نشد: {e}"));
+                return;
+            }
         }
         drop(f);
         meta.prepared = true;
@@ -756,8 +804,12 @@ fn run(job: Arc<Job>) {
     let result = if split { download_split(&job, &phones, &meta, file) } else { download_single(&job, &phones, &meta.final_url, file) };
     let final_path = job.path.lock().unwrap().clone();
     match result {
+        Ok(()) if job.cancel.load(Ordering::SeqCst) => {
+            let _ = std::fs::remove_file(&meta.part);
+            job.state.store(CANCELLED, Ordering::SeqCst);
+        }
         Ok(()) => {
-            if let Err(e) = std::fs::rename(&meta.part, &final_path) {
+            if let Err(e) = publish(&meta.part, &final_path) {
                 job.fail(&format!("تغییر نام فایل ناموفق بود: {e}"));
             } else {
                 job.state.store(DONE, Ordering::SeqCst);
@@ -790,18 +842,20 @@ fn download_single(job: &Arc<Job>, phones: &Arc<Vec<Phone>>, url: &str, mut file
     let mut last = String::from("دانلود ناموفق بود");
     for (i, ph) in phones.iter().enumerate() {
         let Some(a) = agent(ph.port) else { continue };
-        let resp = match a.get(url).call() {
+        let resp = match a.get(url).set("Accept-Encoding", "identity").call() {
             Ok(r) => r,
             Err(e) => {
                 last = format!("دانلود ناموفق بود: {e}");
                 continue;
             }
         };
+        if resp.status() != 200 { return Err("سرور فایل کامل رو نفرستاد".into()); }
         if job.total.load(Ordering::SeqCst) == 0 {
             if let Some(n) = resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok()) {
                 job.total.store(n, Ordering::SeqCst);
             }
         }
+        let expected = job.total.load(Ordering::SeqCst);
         let mut rd = resp.into_reader();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
@@ -812,9 +866,15 @@ fn download_single(job: &Arc<Job>, phones: &Arc<Vec<Phone>>, url: &str, mut file
             if n == 0 {
                 break;
             }
+            if expected > 0 && job.done.load(Ordering::SeqCst).saturating_add(n as u64) > expected {
+                return Err("اندازه فایل تغییر کرد".into());
+            }
             file.write_all(&buf[..n]).map_err(|e| format!("نوشتن فایل ناموفق بود: {e}"))?;
             job.done.fetch_add(n as u64, Ordering::SeqCst);
             phones[i].bytes.fetch_add(n as u64, Ordering::SeqCst);
+        }
+        if expected > 0 && job.done.load(Ordering::SeqCst) != expected {
+            return Err("دانلود ناقصه".into());
         }
         return Ok(());
     }
@@ -837,51 +897,58 @@ fn download_split(job: &Arc<Job>, phones: &Arc<Vec<Phone>>, meta: &Meta, file: s
         }
     }
     job.done.store(already, Ordering::SeqCst);
-    let queue = Mutex::new(queue);
+    struct Work {
+        pending: VecDeque<(usize, u64, u64, u32)>,
+        remaining: usize,
+        fatal: Option<String>,
+    }
+    // An empty queue does not mean success while another phone is still fetching a piece.
+    // Keep idle workers available until every piece succeeds or the job stops.
+    let work = Mutex::new(Work { remaining: queue.len(), pending: queue, fatal: None });
+    let changed = std::sync::Condvar::new();
     let file = Mutex::new(file);
-    let fatal: Mutex<Option<String>> = Mutex::new(None);
     let url = meta.final_url.as_str();
 
     std::thread::scope(|sc| {
         for (pi, ph) in phones.iter().enumerate() {
             for _ in 0..PER_PHONE {
-                let (queue, file, fatal) = (&queue, &file, &fatal);
+                let (work, file, changed) = (&work, &file, &changed);
                 sc.spawn(move || {
                     let Some(a) = agent(ph.port) else { return };
-                    let mut my_failures = 0u32;
+                    let mut failures = 0;
                     loop {
-                        if job.stop_requested() || fatal.lock().unwrap().is_some() {
-                            break;
-                        }
-                        let Some((ci, a0, a1, attempts)) = queue.lock().unwrap().pop_front() else { break };
-                        match fetch_piece(&a, url, a0, a1, file, job, phones, pi) {
+                        let (ci, from, to, attempts) = {
+                            let mut w = work.lock().unwrap();
+                            loop {
+                                if job.stop_requested() || w.fatal.is_some() || w.remaining == 0 { return; }
+                                if let Some(piece) = w.pending.pop_front() { break piece; }
+                                w = changed.wait(w).unwrap();
+                            }
+                        };
+                        let result = fetch_piece(&a, url, from, to, file, job, phones, pi);
+                        let mut w = work.lock().unwrap();
+                        match result {
                             Ok(()) => {
-                                my_failures = 0;
-                                if let Some(d) = job.meta.lock().unwrap().done_chunks.get_mut(ci) {
-                                    *d = true;
-                                }
+                                failures = 0;
+                                job.meta.lock().unwrap().done_chunks[ci] = true;
+                                w.remaining -= 1;
                             }
-                            Err(e) => {
-                                if job.stop_requested() {
-                                    break;
-                                }
-                                // the piece goes back in the queue so another phone can take it
-                                if attempts + 1 >= 8 {
-                                    *fatal.lock().unwrap() = Some(format!("یه تکه از فایل بعد از چند بار تلاش دانلود نشد: {e}"));
-                                    break;
-                                }
-                                queue.lock().unwrap().push_back((ci, a0, a1, attempts + 1));
-                                my_failures += 1;
-                                if e == "norange" {
-                                    *fatal.lock().unwrap() = Some("این سرور دانلود تکه‌تکه رو قبول نمی‌کنه".into());
-                                    break;
-                                }
-                                if my_failures >= 4 {
-                                    break; // this connection gives up, the others carry on
-                                }
-                                std::thread::sleep(Duration::from_millis(700));
+                            Err(_) if job.stop_requested() => {}
+                            Err(e) if e == "norange" => {
+                                w.fatal = Some("بازه‌ی فایل در پاسخ سرور درست نیست".into());
+                            }
+                            Err(e) if attempts + 1 >= 8 => {
+                                w.fatal = Some(format!("یه تکه از فایل بعد از چند بار تلاش دانلود نشد: {e}"));
+                            }
+                            Err(_) => {
+                                w.pending.push_back((ci, from, to, attempts + 1));
+                                failures += 1;
                             }
                         }
+                        changed.notify_all();
+                        if job.stop_requested() || w.fatal.is_some() || failures >= 4 { return; }
+                        drop(w);
+                        if failures > 0 { std::thread::sleep(Duration::from_millis(700)); }
                     }
                 });
             }
@@ -891,7 +958,7 @@ fn download_split(job: &Arc<Job>, phones: &Arc<Vec<Phone>>, meta: &Meta, file: s
     if job.stop_requested() {
         return Err("متوقف شد".into());
     }
-    if let Some(e) = fatal.lock().unwrap().clone() {
+    if let Some(e) = work.into_inner().unwrap().fatal {
         return Err(e);
     }
     if job.meta.lock().unwrap().done_chunks.iter().any(|d| !*d) {
@@ -936,10 +1003,12 @@ fn fetch_piece_inner(
 ) -> Result<(), String> {
     let resp = a
         .get(url)
+        .set("Accept-Encoding", "identity")
         .set("Range", &format!("bytes={from}-{to}"))
         .call()
         .map_err(|e| e.to_string())?;
-    if resp.status() != 206 {
+    let total = job.total.load(Ordering::SeqCst);
+    if resp.status() != 206 || resp.header("Content-Range").and_then(|h| range_total(h, from, to)) != Some(total) {
         return Err("norange".into());
     }
     let mut rd = resp.into_reader();
@@ -1202,6 +1271,37 @@ pub(crate) mod tests {
         assert_eq!(job.state.load(Ordering::SeqCst), DONE, "error: {}", job.error.lock().unwrap());
         let got = std::fs::read(job.path.lock().unwrap().clone()).unwrap();
         assert!(got == *data);
+    }
+
+    #[test]
+    fn unicode_and_windows_file_names() {
+        assert_eq!(percent_decode("a%2ب"), "a%2ب");
+        assert_eq!(percent_decode("%D8%A7"), "ا");
+        assert_eq!(clean_name("CON.txt"), "_CON.txt");
+        assert_eq!(clean_name("lpt1"), "_lpt1");
+        assert_eq!(clean_name(".."), "download.bin");
+        assert_eq!(clean_name("x\u{202e}jpg.exe"), "x_jpg.exe");
+    }
+
+    #[test]
+    fn range_must_be_the_requested_piece() {
+        assert_eq!(range_total("bytes 11-19/20", 11, 19), Some(20));
+        assert_eq!(range_total("bytes 0-8/20", 11, 19), None);
+        assert_eq!(range_total("bytes 11-19/19", 11, 19), None);
+    }
+
+    #[test]
+    fn concurrent_names_and_existing_destination() {
+        let dir = std::env::temp_dir().join(format!("sn-reserve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, part, f1) = reserve_path(&dir, "same.bin").unwrap();
+        let (b, _, f2) = reserve_path(&dir, "same.bin").unwrap();
+        assert_ne!(a, b);
+        drop((f1, f2));
+        std::fs::write(&a, b"existing").unwrap();
+        assert!(publish(&part, &a).is_err());
+        assert_eq!(std::fs::read(a).unwrap(), b"existing");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="update_available">نسخه %1$s اومده</string>
+    <string name="usage_and_time">%1$s  ·  %2$s</string>
+    <string name="timer_zero" translatable="false">00:00:00</string>
+</resources>

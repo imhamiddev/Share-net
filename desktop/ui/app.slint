@@ -8,12 +8,12 @@ global Pal {
     out property <color> card: dark ? #141415 : #FFFFFF;
     out property <color> line: dark ? #242427 : #E6E6EA;
     out property <color> text: dark ? #FFFFFF : #141416;
-    out property <color> mute: dark ? #8E8E93 : #6F6F76;
-    out property <color> dim: dark ? #5C5C61 : #A4A4AB;
+    out property <color> mute: dark ? #A5A5AD : #61616B;
+    out property <color> dim: dark ? #85858E : #70707A;
     out property <color> step-text: dark ? #D2D2D6 : #3E3E45;
     out property <color> acc: #FF7A1A;
     out property <color> on-acc: #190C00;
-    out property <color> lo: dark ? #FF8A33 : #E85D00;
+    out property <color> lo: dark ? #FF8A33 : #B34500;
     out property <color> soft: dark ? #1D1D20 : #EDEDF0;
     out property <color> soft-hi: dark ? #28282C : #E1E1E6;
     out property <color> inset: dark ? #0C0C0D : #F2F2F5;
@@ -205,39 +205,6 @@ component ToggleCard inherits Rectangle {
     }
 }
 
-component StatCard inherits Rectangle {
-    in property <string> label;
-    in property <string> value;
-    property <float> appear: 0;
-    opacity: root.appear;
-    animate appear { duration: 240ms; easing: ease-out; }
-    init => { root.appear = 1; }
-    height: 54px;
-    preferred-width: 88px;
-    horizontal-stretch: 1;
-    background: Pal.card;
-    border-width: 1px;
-    border-color: Pal.line;
-    border-radius: 20px;
-    VerticalLayout {
-        alignment: center;
-        spacing: 2px;
-        Text {
-            text: "\u{200F}" + root.label;
-            color: Pal.mute;
-            font-size: 11px;
-            horizontal-alignment: center;
-        }
-        Text {
-            text: root.value;
-            color: Pal.lo;
-            font-size: 13.5px;
-            font-weight: 700;
-            horizontal-alignment: center;
-        }
-    }
-}
-
 component DiagRow inherits Rectangle {
     in property <int> state;
     in property <string> title;
@@ -333,10 +300,15 @@ component Orb inherits Rectangle {
     width: 264px * root.k;
     height: 264px * root.k;
 
-    property <float> t: animation-tick() / 1s;
+    accessible-role: button;
+    accessible-label: root.on ? "قطع اتصال" : "اتصال به گوشی";
+    accessible-action-default => { if (!root.busy) { root.clicked(); } }
+    property <float> scale: power.pressed ? 0.94 : (power.has-hover && !root.busy ? 1.035 : 1);
+    animate scale { duration: 145ms; easing: ease-out; }
+    property <float> t: root.on || root.busy ? animation-tick() / 1s : 0;
     property <float> p1: Math.mod(t, 3.0) / 3.0;
     property <float> p2: Math.mod(t + 1.5, 3.0) / 3.0;
-    property <angle> a0: (t * 360) * 1deg;
+    property <angle> a0: root.busy ? Math.mod(t, 1.0) * 360deg : 0deg;
     property <angle> a1: a0 + 270deg;
 
     // soft glow behind everything
@@ -345,8 +317,8 @@ component Orb inherits Rectangle {
         height: 264px * root.k;
         border-radius: 132px * root.k;
         background: @radial-gradient(circle, #FF7A1A55 0%, #FF7A1A00 72%);
-        opacity: root.on ? 1.0 : 0.0;
-        animate opacity { duration: 500ms; }
+        opacity: root.on ? 1.0 : (power.has-hover || root.busy ? 0.48 : 0);
+        animate opacity { duration: 240ms; easing: ease-out; }
     }
 
     // two slow pulses leaving the button
@@ -394,29 +366,30 @@ component Orb inherits Rectangle {
 
     // the button: dark when off, solid accent when on
     Rectangle {
-        width: 148px * root.k;
-        height: 148px * root.k;
+        width: 148px * root.k * root.scale;
+        height: 148px * root.k * root.scale;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        border-radius: 74px * root.k;
+        border-radius: 74px * root.k * root.scale;
         background: Pal.off-fill;
         border-width: 1px;
-        border-color: Pal.orb-border;
+        border-color: power.has-hover ? Pal.acc : Pal.orb-border;
+        animate border-color { duration: 160ms; }
     }
     Rectangle {
-        width: 148px * root.k;
-        height: 148px * root.k;
+        width: 148px * root.k * root.scale;
+        height: 148px * root.k * root.scale;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
-        border-radius: 74px * root.k;
+        border-radius: 74px * root.k * root.scale;
         background: Pal.acc;
         opacity: root.on ? 1.0 : 0.0;
         animate opacity { duration: 450ms; }
     }
 
     Path {
-        width: 62px * root.k;
-        height: 62px * root.k;
+        width: 62px * root.k * root.scale;
+        height: 62px * root.k * root.scale;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         viewbox-width: 24;
@@ -445,7 +418,7 @@ component Orb inherits Rectangle {
         animate opacity { duration: 250ms; }
     }
 
-    TouchArea {
+    power := TouchArea {
         width: 148px * root.k;
         height: 148px * root.k;
         x: (parent.width - self.width) / 2;
@@ -877,58 +850,6 @@ component CatIcon inherits Rectangle {
 
 export struct BarItem { label: string, frac: float, text: string, today: bool }
 
-component MiniStat inherits Rectangle {
-    in property <string> label;
-    in property <string> value;
-    in property <string> icon;
-    height: 92px;
-    horizontal-stretch: 1;
-    preferred-width: 10px;
-    background: Pal.card;
-    border-width: 1px;
-    border-color: Pal.line;
-    border-radius: 24px;
-    VerticalLayout {
-        padding: 14px;
-        spacing: 8px;
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            Text {
-                text: "\u{200F}" + root.label;
-                color: Pal.mute;
-                font-size: 12.5px;
-                vertical-alignment: center;
-            }
-            Path {
-                width: 18px;
-                height: 18px;
-                viewbox-width: 24;
-                viewbox-height: 24;
-                commands: root.icon;
-                stroke: Pal.acc;
-                stroke-width: 2px;
-                stroke-line-cap: round;
-                stroke-line-join: round;
-                fill: transparent;
-            }
-        }
-        Rectangle {
-            height: 34px;
-            border-radius: 17px;
-            background: Pal.inset;
-            Text {
-                text: root.value;
-                color: Pal.text;
-                font-size: 14.5px;
-                font-weight: 700;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-        }
-    }
-}
-
 component RateCell inherits Rectangle {
     in property <string> label;
     in property <string> value;
@@ -999,6 +920,8 @@ export component MainWindow inherits Window {
     in-out property <string> phone-text: "—";
     in-out property <string> ip-text: "—";
     in-out property <bool> ip-visible: false;
+    in-out property <bool> ip-busy: false;
+    in-out property <int> ip-request: 0;
     in-out property <string> error-text: "";
     in-out property <bool> error-info: false;
 
@@ -1014,6 +937,9 @@ export component MainWindow inherits Window {
         if (root.view != root.shown) {
             root.pa = 0;
             fade-timer.running = true;
+        } else {
+            fade-timer.running = false;
+            root.pa = 1;
         }
     }
     fade-timer := Timer {
@@ -1181,6 +1107,11 @@ export component MainWindow inherits Window {
         key-pressed(event) => {
             if (event.text == Key.Escape && root.modal-visible) {
                 root.modal-cancel();
+                return accept;
+            }
+            if ((event.text == Key.Return || event.text == " ") && root.shown == 0 && root.view == 0
+                && !root.busy && !root.modal-visible) {
+                root.orb-clicked();
                 return accept;
             }
             return reject;
@@ -1568,8 +1499,10 @@ export component MainWindow inherits Window {
                                     height: 34px;
                                     y: (parent.height - self.height) / 2;
                                     border-radius: 17px;
-                                    background: Pal.soft;
-                                    Path {
+                                    background: ta-refresh.has-hover && ta-refresh.enabled ? Pal.soft-hi : Pal.soft;
+                                    animate background { duration: 140ms; }
+                                    if root.ip-busy : Spinner { x: 9px; y: 9px; }
+                                    if !root.ip-busy : Path {
                                         width: 18px;
                                         height: 18px;
                                         x: 8px;
@@ -1577,14 +1510,14 @@ export component MainWindow inherits Window {
                                         viewbox-width: 24;
                                         viewbox-height: 24;
                                         commands: "M20 12 A8 8 0 1 1 17.6 6.3 M20 4 V8.5 H15.5";
-                                        stroke: root.ip-visible ? Pal.acc : Pal.mute;
+                                        stroke: root.connected ? Pal.lo : Pal.mute;
                                         stroke-width: 1.8px;
                                         stroke-line-cap: round;
                                         fill: transparent;
                                     }
                                     ta-refresh := TouchArea {
                                         mouse-cursor: pointer;
-                                        enabled: root.ip-visible;
+                                        enabled: root.connected && !root.busy && !root.ip-busy;
                                         clicked => { root.ip-refresh(); }
                                     }
                                 }
@@ -1595,7 +1528,7 @@ export component MainWindow inherits Window {
                                     Text {
                                         text: root.ip-visible
                                             ? (root.ip-country != "" ? "\u{200F}" + root.ip-country : "\u{200F}" + "آیپی تو")
-                                            : "\u{200F}" + "گوشی";
+                                            : "\u{200F}" + (root.ip-busy ? "در حال دریافت آی‌پی…" : root.connected ? "آی‌پی پیدا نشد" : "گوشی");
                                         color: Pal.text;
                                         font-size: 15px;
                                         font-weight: 700;
@@ -1686,9 +1619,9 @@ export component MainWindow inherits Window {
                             }
                         }
                         Text {
-                            text: "\u{200F}" + "USB debugging روشن باشه";
-                            color: Pal.dim;
-                            font-size: 11px;
+                            text: "\u{200F}" + (root.connected ? "مصرف این اتصال  ·  " + root.used-text : "USB debugging روشن باشه");
+                            color: Pal.mute;
+                            font-size: 12px;
                             horizontal-alignment: center;
                         }
                         }

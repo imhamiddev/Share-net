@@ -58,7 +58,33 @@ class ProxyService : Service() {
         }
     }
 
+    // Also enforce the debugging gate while the activity is paused or has been swiped away.
+    private val debuggingObserver = object : android.database.ContentObserver(
+        android.os.Handler(android.os.Looper.getMainLooper())
+    ) {
+        override fun onChange(selfChange: Boolean) {
+            if (!usbDebuggingOn(this@ProxyService)) stopSelf()
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        contentResolver.registerContentObserver(
+            android.provider.Settings.Global.getUriFor(android.provider.Settings.Global.ADB_ENABLED),
+            false, debuggingObserver
+        )
+    }
+
     private var wakeLock: PowerManager.WakeLock? = null
+    private val wakeHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val renewWakeLock = object : Runnable {
+        override fun run() {
+            val proxy = server ?: return
+            // A disconnected PC must not hold the phone awake indefinitely.
+            if (proxy.recentlyUsed()) wakeLock?.acquire(90_000L)
+            wakeHandler.postDelayed(this, 30_000L)
+        }
+    }
 
     // ---- usage statistics (saved on the phone, see UsageStore)
     private var tracker: Thread? = null
@@ -157,8 +183,8 @@ class ProxyService : Service() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sharenet:proxy").apply {
                 setReferenceCounted(false)
-                acquire()
             }
+            renewWakeLock.run()
         }
         return START_STICKY
     }
@@ -187,7 +213,7 @@ class ProxyService : Service() {
             .setColor(0xFFFF7A1A.toInt())
             .setSmallIcon(R.drawable.ic_stat_net)
             .setLargeIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
-            .setColorized(true)
+            .apply { if (Build.VERSION.SDK_INT >= 26) setColorized(true) }
             .setContentIntent(openPi)
             .setOngoing(true)
             .addAction(
@@ -210,6 +236,7 @@ class ProxyService : Service() {
     }
 
     override fun onDestroy() {
+        contentResolver.unregisterContentObserver(debuggingObserver)
         trackerRun = false
         tracker?.interrupt()
         tracker = null
@@ -219,6 +246,7 @@ class ProxyService : Service() {
         udp = null
         server?.stop()
         server = null
+        wakeHandler.removeCallbacks(renewWakeLock)
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         super.onDestroy()
