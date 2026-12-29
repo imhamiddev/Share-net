@@ -1,8 +1,8 @@
 //! What the "Phones" page shows: for every phone its speed, data used and open connections, and
 //! for every program which phone it goes through and how much it uses.
 //!
-//! The numbers of a phone come from the phone itself (its app counts the bytes it carries, also
-//! for downloads); the numbers of a program come from the relay (see `pool::Flow`).
+//! The relay counts TCP, UDP and download traffic. Classic single-phone connections
+//! read Android counters when the bundled routing engine is unavailable.
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -124,7 +124,7 @@ impl Monitor {
                 let (used, down, up) = self.phone(&b.serial, c);
                 let state = if !b.enabled.load(Ordering::SeqCst) {
                     1
-                } else if !present || !b.alive.load(Ordering::SeqCst) {
+                } else if !present || !b.usable() {
                     2
                 } else {
                     0

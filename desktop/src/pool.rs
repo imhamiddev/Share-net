@@ -1,12 +1,6 @@
-//! Several phones at once: every phone is one backend, and new connections are spread over them.
-//!
-//! * `pick` chooses the phone for a new connection: the one with the fewest open connections, or,
-//!   when "sticky" is on, always the same phone for the same site (so a login keeps its IP).
-//! * a phone that stops answering is marked dead and skipped until it answers again.
-//! * the user can switch a phone off (`enabled`) without unplugging it, and pin a program to one
-//!   phone (`pins`): new connections of that program always use that phone.
-//! * every open connection is a `Flow`: it knows its phone, its destination, the program that
-//!   opened it and how many bytes it carried, so the phones page can show who uses what.
+//! Source selection for USB proxies and Windows adapters.
+//! A lease keeps an established connection on one route. Weighted scheduling,
+//! per-site affinity and app pins apply only when opening new connections.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -16,9 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub struct Backend {
+    pub meter: crate::links::Meter,
+    pub adapter: Mutex<Option<crate::native::Adapter>>,
     pub serial: String,
     pub name: String,
-    /// local port that `adb forward` maps to this phone's SOCKS proxy
+    /// Unique per-session slot. For USB it also identifies the forwarded port.
     pub socks: u16,
     /// local port mapped to this phone's UDP gateway
     pub gw: u16,
@@ -27,6 +23,7 @@ pub struct Backend {
     /// connections / UDP associations that are open right now
     pub active: AtomicUsize,
     pub alive: AtomicBool,
+    pub detached: AtomicBool,
     /// the user switched this phone off: it stays plugged in but gets no new connections
     pub enabled: AtomicBool,
 }
@@ -34,6 +31,8 @@ pub struct Backend {
 impl Backend {
     pub fn new(serial: &str, name: &str, socks: u16, gw: u16, udp: bool) -> Backend {
         Backend {
+            meter: crate::links::Meter::new(),
+            adapter: Mutex::new(None),
             serial: serial.to_string(),
             name: name.to_string(),
             socks,
@@ -41,13 +40,17 @@ impl Backend {
             udp: AtomicBool::new(udp),
             active: AtomicUsize::new(0),
             alive: AtomicBool::new(true),
+            detached: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
         }
     }
 
     /// Can this phone take a new connection right now?
     pub fn usable(&self) -> bool {
-        self.alive.load(Ordering::SeqCst) && self.enabled.load(Ordering::SeqCst)
+        self.alive.load(Ordering::SeqCst)
+            && self.enabled.load(Ordering::SeqCst)
+            && !self.meter.exhausted()
+            && self.meter.failures.load(Ordering::Relaxed) < 3
     }
 }
 
@@ -103,8 +106,9 @@ struct Total {
 
 pub struct Pool {
     list: RwLock<Vec<Arc<Backend>>>,
-    pub sticky: bool,
-    rr: AtomicUsize,
+    pub sticky: AtomicBool,
+    rotation: Mutex<crate::links::Rotation>,
+    pub profile: std::sync::atomic::AtomicU8,
     /// program (lowercase, no ".exe") -> serial of the phone it must use
     pins: RwLock<HashMap<String, String>>,
     flows: Mutex<Vec<Arc<Flow>>>,
@@ -150,8 +154,9 @@ impl Pool {
     pub fn new(backends: Vec<Backend>, sticky: bool) -> Arc<Pool> {
         Arc::new(Pool {
             list: RwLock::new(backends.into_iter().map(Arc::new).collect()),
-            sticky,
-            rr: AtomicUsize::new(0),
+            sticky: AtomicBool::new(sticky),
+            rotation: Default::default(),
+            profile: Default::default(),
             pins: RwLock::new(HashMap::new()),
             flows: Mutex::new(Vec::new()),
             next_flow: AtomicU64::new(1),
@@ -183,47 +188,35 @@ impl Pool {
     /// phones with a working UDP gateway, `skip` are phones that already failed for this connection.
     pub fn pick(&self, key: Option<&[u8]>, need_udp: bool, skip: &[usize]) -> Option<Lease> {
         let list = self.list();
-        let ok = |i: usize, b: &Arc<Backend>| {
-            !skip.contains(&i) && b.usable() && (!need_udp || b.udp.load(Ordering::SeqCst))
-        };
-        let mut best: Option<usize> = None;
-        if self.sticky && key.is_some() {
-            // the same site always lands on the same phone (highest hash wins, stable when one leaves)
-            let k = key.unwrap_or(&[]);
-            let mut best_score = 0u64;
+        let ok =
+            |i: usize, b: &Arc<Backend>| !skip.contains(&i) && b.usable() && (!need_udp || b.udp.load(Ordering::SeqCst));
+        let profile = self.profile.load(Ordering::Relaxed);
+        let weights: Vec<f64> =
+            list.iter().enumerate().map(|(i, b)| if ok(i, b) { b.meter.score(profile) } else { 0.0 }).collect();
+        let best = if let Some(k) = key.filter(|_| self.sticky.load(Ordering::Relaxed) || profile == 2) {
+            // Weighted rendezvous hashing keeps a site's IP stable.
+            let mut best = None;
+            let mut cost = f64::INFINITY;
             for (i, b) in list.iter().enumerate() {
-                if !ok(i, b) {
+                if weights[i] == 0.0 {
                     continue;
                 }
-                let mut h = DefaultHasher::new();
-                k.hash(&mut h);
-                i.hash(&mut h);
-                let s = h.finish();
-                if best.is_none() || s > best_score {
+                let mut hash = DefaultHasher::new();
+                k.hash(&mut hash);
+                b.serial.hash(&mut hash);
+                let x = (hash.finish() as f64 + 1.0) / (u64::MAX as f64 + 1.0);
+                let value = -x.ln() / b.meter.weight.load(Ordering::Relaxed) as f64;
+                if value < cost {
+                    cost = value;
                     best = Some(i);
-                    best_score = s;
                 }
             }
+            best
+        } else if profile == 4 {
+            weights.iter().enumerate().filter(|(_, w)| **w > 0.0).max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i)
         } else {
-            let n = list.len();
-            if n == 0 {
-                return None;
-            }
-            let start = self.rr.fetch_add(1, Ordering::SeqCst);
-            let mut best_load = usize::MAX;
-            for off in 0..n {
-                let i = (start + off) % n;
-                let b = &list[i];
-                if !ok(i, b) {
-                    continue;
-                }
-                let load = b.active.load(Ordering::SeqCst);
-                if load < best_load {
-                    best_load = load;
-                    best = Some(i);
-                }
-            }
-        }
+            self.rotation.lock().unwrap().next(&weights)
+        };
         let b = list[best?].clone();
         b.active.fetch_add(1, Ordering::SeqCst);
         Some(Lease(b))

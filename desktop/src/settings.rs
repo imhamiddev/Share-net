@@ -8,6 +8,8 @@ use std::path::PathBuf;
 pub struct Settings {
     /// when the phone link drops by itself, cut the PC's internet instead of leaking the real IP
     pub kill_switch: bool,
+    pub sources: std::collections::HashMap<String, Source>,
+    pub profile: u8,
     /// carry UDP (games, calls, QUIC) through the phone as well
     pub udp: bool,
     /// data cap in MB, 0 = off
@@ -51,6 +53,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             kill_switch: false,
+            sources: Default::default(),
+            profile: 0,
             udp: true,
             cap_mb: 0,
             used_bytes: 0,
@@ -155,5 +159,31 @@ pub fn split_mode_desc(m: u8) -> &'static str {
         2 => "برنامه‌های لیست از اینترنت گوشی استفاده نمی‌کنن و مستقیم از اینترنت خود PC می‌رن. بقیه از گوشی.",
         3 => "همه از گوشی می‌رن، ولی برنامه‌های لیست کلاً اینترنت ندارن (با Windows Firewall بسته می‌شن).",
         _ => "هیچ فیلتری نیست و کل ترافیک PC از گوشی رد می‌شه.",
+    }
+}
+
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Source {
+    pub enabled: Option<bool>,
+    pub weight: u32,
+    pub cap_mb: u64,
+    pub used: u64,
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        Self { enabled: None, weight: 100, cap_mb: 0, used: 0 }
+    }
+}
+
+impl Settings {
+    pub fn source(&self, id: &str) -> Source {
+        self.sources.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn selected(&self, id: &str) -> bool {
+        self.sources.get(id).and_then(|s| s.enabled).unwrap_or(!id.starts_with("win:"))
     }
 }

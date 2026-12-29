@@ -5,6 +5,9 @@ slint::include_modules!();
 #[cfg(windows)]
 mod lnk;
 mod relay;
+mod native;
+mod links;
+mod sources;
 mod settings;
 mod singbox;
 mod dl;
@@ -43,8 +46,6 @@ const RELAY_PORT: u16 = 1081;
 const PKG: &str = "dev.imhamiddev.sharenet";
 const REPO: &str = "imhamiddev/Share-net";
 
-/// Phones the user switched off in the picker (every other plugged-in phone is used).
-static EXCLUDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The phones of the current connection when more than one is used.
 static POOL: Mutex<Option<Arc<pool::Pool>>> = Mutex::new(None);
 /// local ports of phone number i: its SOCKS proxy and its UDP gateway
@@ -60,7 +61,7 @@ fn primary_port() -> u16 {
     match current_pool() {
         Some(p) => {
             let l = p.list();
-            l.iter().find(|b| b.usable()).or_else(|| l.first()).map(|b| b.socks).unwrap_or(PORT)
+            l.iter().find(|b| b.usable()).map(|b| b.meter.lane.load(Ordering::Relaxed)).unwrap_or(0)
         }
         None => PORT,
     }
@@ -71,6 +72,7 @@ static SELECTED: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Clone)]
 struct Dev {
+    adapter: Option<native::Adapter>,
     serial: String,
     name: String,
 }
@@ -78,7 +80,7 @@ struct Dev {
 struct AppState {
     // A poll that started before the user clicked disconnect must not tear down the next tunnel.
     operation: Mutex<()>,
-    // Counters sampled before tunnel startup. A phone may have shared in a previous session.
+    // Session baseline. The legacy single-phone counters can include earlier traffic.
     baseline: Mutex<Option<StatsAcc>>,
     tunnel: Mutex<Option<Child>>,
     /// local SOCKS5/UDP front for the phone, only running with the split-tunnel engine
@@ -115,7 +117,7 @@ struct Shared {
 
 #[derive(Default)]
 struct Status {
-    /// "no_device" | "unauthorized" | "ready"
+    /// "no_device" | "unauthorized" | "choose" | "ready"
     device_state: String,
     device: Option<String>,
     devices: Vec<Dev>,
@@ -170,18 +172,15 @@ impl StatsAcc {
     }
 
     fn sample(&mut self) -> Option<(u64, u64)> {
-        let ports: Vec<u16> = match current_pool() {
-            Some(p) => p.list().iter().filter(|b| b.usable()).map(|b| b.socks).collect(),
-            None => vec![PORT],
-        };
-        let mut any = false;
-        for port in ports {
-            if let Some(p) = fetch_stats_port(port) {
-                any = true;
-                self.record(port, p);
+        if let Some(p) = current_pool() {
+            for b in p.list() {
+                self.record(b.socks,PhoneStats {
+                    up:b.meter.up.load(Ordering::Relaxed),down:b.meter.down.load(Ordering::Relaxed),
+                    active:b.active.load(Ordering::Relaxed) as u32,started:1
+                });
             }
-        }
-        any.then_some((self.up, self.down))
+        } else { self.record(PORT,fetch_stats_port(PORT)?); }
+        Some((self.up,self.down))
     }
 }
 
@@ -302,6 +301,7 @@ fn scan_devices() -> Scan {
         for line in list.lines().skip_while(|l| !l.starts_with("List of devices")).skip(1) {
             let mut it = line.split_whitespace();
             let (Some(serial), Some(state)) = (it.next(), it.next()) else { continue };
+            if serial.starts_with("win:") {continue;} // Reserved for adapter GUIDs.
             match state {
                 "device" => {
                     let name = line
@@ -310,7 +310,7 @@ fn scan_devices() -> Scan {
                         .map(|m| m.replace('_', " "))
                         .unwrap_or_else(|| serial.to_string());
                     let name = device_title(serial, &name);
-                    ready.push(Dev { serial: serial.to_string(), name });
+                    ready.push(Dev { adapter: None, serial: serial.to_string(), name });
                 }
                 "unauthorized" => unauthorized = true,
                 _ => {}
@@ -325,65 +325,92 @@ fn scan_devices() -> Scan {
             d.name = format!("{} ({tail})", d.name);
         }
     }
+    ready.extend(native::discover());
     Scan { ready, unauthorized }
 }
 
-/// The phones that take part in the next connection: every ready phone the user did not switch off.
-fn chosen_set(ready: &[Dev]) -> Vec<Dev> {
-    let ex = EXCLUDED.lock().unwrap().clone();
-    let v: Vec<Dev> = ready.iter().filter(|d| !ex.contains(&d.serial)).cloned().collect();
-    if v.is_empty() {
-        ready.first().cloned().into_iter().collect()
-    } else {
-        v
-    }
+fn chosen_set(ready: &[Dev], cfg: &Settings) -> Vec<Dev> {
+    ready.iter().filter(|d| cfg.selected(&d.serial)).cloned().collect()
 }
 
-/// (state, the phone in use, every ready phone). While a connection is up we never switch phones:
-/// if the chosen one disappears, the state is not "ready" even when another phone is plugged in.
-/// With several phones the link lives as long as at least one of them is plugged in.
-fn device_status(connected: bool) -> (String, Option<Dev>, Vec<Dev>) {
+fn device_status(connected: bool, cfg: &Settings) -> (String, Option<Dev>, Vec<Dev>) {
     let scan = scan_devices();
-    if let Some(p) = current_pool() {
-        for b in p.list().iter() {
-            if !scan.ready.iter().any(|d| d.serial == b.serial) {
-                b.alive.store(false, Ordering::SeqCst);
+    let pool = current_pool();
+    let selected = SELECTED.lock().unwrap().clone();
+    let chosen = scan
+        .ready
+        .iter()
+        .find(|d| {
+            if let Some(p) = &pool {
+                return p.get(&d.serial).is_some_and(|b| b.enabled.load(Ordering::Relaxed));
             }
-        }
-        let chosen = scan
-            .ready
-            .iter()
-            .find(|d| p.list().iter().any(|b| b.serial == d.serial))
-            .cloned();
-        if let Some(d) = &chosen {
-            *SELECTED.lock().unwrap() = Some(d.serial.clone());
-        }
-        let ds = if chosen.is_some() {
-            "ready"
-        } else if scan.unauthorized {
-            "unauthorized"
-        } else {
-            "no_device"
-        };
-        return (ds.to_string(), chosen, scan.ready);
-    }
-    let sel = SELECTED.lock().unwrap().clone();
-    let mut chosen = sel
-        .as_ref()
-        .and_then(|s| scan.ready.iter().find(|d| &d.serial == s).cloned());
-    if !connected {
-        // the first phone that is switched on in the picker is the "main" one
-        chosen = chosen_set(&scan.ready).into_iter().next();
-        *SELECTED.lock().unwrap() = chosen.as_ref().map(|d| d.serial.clone());
-    }
-    let ds = if chosen.is_some() {
+            if connected {
+                return selected.as_ref() == Some(&d.serial);
+            }
+            cfg.selected(&d.serial)
+        })
+        .cloned();
+    let first_usb = scan.ready.iter().find(|d| {
+        d.adapter.is_none() && cfg.selected(&d.serial) && pool.as_ref().is_none_or(|p| p.get(&d.serial).is_some())
+    });
+    *SELECTED.lock().unwrap() = first_usb.map(|d| d.serial.clone());
+    let state = if chosen.is_some() {
         "ready"
     } else if scan.unauthorized {
         "unauthorized"
+    } else if !scan.ready.is_empty() {
+        "choose"
     } else {
         "no_device"
     };
-    (ds.to_string(), chosen, scan.ready)
+    (state.to_string(), chosen, scan.ready)
+}
+
+/// Keep the TUN attached when every path disappears. This avoids routing through
+/// an unselected NIC while waiting for the original adapter or phone to return.
+fn reconcile(p: &Arc<pool::Pool>, ready: &[Dev], udp: bool) {
+    for b in p.list() {
+        if !b.enabled.load(Ordering::Relaxed) {
+            continue;
+        }
+        if b.meter.exhausted() {
+            p.kill_flows_of(&b.serial);
+            continue;
+        }
+        let Some(d) = ready.iter().find(|d| d.serial == b.serial) else {
+            if b.alive.swap(false, Ordering::SeqCst) {
+                p.kill_flows_of(&b.serial);
+            }
+            b.detached.store(true, Ordering::Relaxed);
+            continue;
+        };
+        let was_out = b.detached.swap(false, Ordering::Relaxed);
+        if was_out {
+            b.meter.failures.store(0, Ordering::Relaxed);
+        }
+        if let Some(nic) = d.adapter {
+            let mut prev = b.adapter.lock().unwrap();
+            if *prev != Some(nic) {
+                p.kill_flows_of(&b.serial);
+                *prev = Some(nic);
+            }
+            b.alive.store(true, Ordering::SeqCst);
+        } else {
+            let mut ok = !was_out && socks_probe_port(b.socks);
+            if !ok {
+                if was_out {
+                    launch_phone(&d.serial);
+                }
+                ok = forward(&d.serial, b.socks, PORT).is_ok() && socks_probe_port(b.socks);
+            }
+            if ok && udp && (was_out || !b.alive.load(Ordering::Relaxed) || !b.udp.load(Ordering::Relaxed)) {
+                b.udp.store(forward(&d.serial, b.gw, UDP_PORT).is_ok() && udpgw_probe_port(b.gw), Ordering::SeqCst);
+            }
+            if b.alive.swap(ok, Ordering::SeqCst) && !ok {
+                p.kill_flows_of(&b.serial);
+            }
+        }
+    }
 }
 
 /// Does the phone behind this local port answer as a SOCKS5 proxy?
@@ -400,33 +427,9 @@ fn socks_probe_port(port: u16) -> bool {
     s.read_exact(&mut b).is_ok() && b == [5, 0]
 }
 
-fn socks_probe() -> bool {
-    match current_pool() {
-        Some(p) => {
-            // every phone is checked: one that answers again is let back in, one that does not is skipped
-            for b in p.list().iter() {
-                if !b.enabled.load(Ordering::SeqCst) {
-                    continue; // switched off by the user: leave it alone
-                }
-                let mut ok = socks_probe_port(b.socks);
-                if !ok {
-                    // a phone that was unplugged and plugged back lost its adb forwards: put them back
-                    ok = forward(&b.serial, b.socks, PORT).is_ok() && socks_probe_port(b.socks);
-                    if ok && b.udp.load(Ordering::SeqCst) {
-                        let _ = forward(&b.serial, b.gw, UDP_PORT);
-                    }
-                }
-                b.alive.store(ok, Ordering::SeqCst);
-            }
-            p.alive_count() > 0
-        }
-        None => socks_probe_port(PORT),
-    }
-}
-
 fn udpgw_probe() -> bool {
     match current_pool() {
-        Some(p) => p.list().iter().any(|b| b.usable() && b.udp.load(Ordering::SeqCst) && udpgw_probe_port(b.gw)),
+        Some(p) => p.list().iter().any(|b| b.usable() && b.udp.load(Ordering::SeqCst) && (b.serial.starts_with("win:") || udpgw_probe_port(b.gw))),
         None => udpgw_probe_port(UDP_PORT),
     }
 }
@@ -531,6 +534,9 @@ static GEO_CC: Mutex<String> = Mutex::new(String::new());
 
 fn geo_protect(st: &AppState) -> Result<(), String> {
     let mut g = st.settings.lock().unwrap();
+    if g.geo_mode && current_pool().is_some_and(|p|p.list().iter().any(|b|b.serial.starts_with("win:") && b.enabled.load(Ordering::SeqCst))) {
+        return Err("قبل از فعال کردن حالت کشور، اینترنت مستقیم ویندوز رو از بخش منابع قطع کن".into());
+    }
     if g.geo_mode && !g.geo_active {
         if !geo::protect(&mut g) {
             return Err("محافظت IPv6 فعال نشد، تنظیمات فایروال ویندوز رو بررسی کن".into());
@@ -727,6 +733,11 @@ fn kill_tunnel(st: &AppState) {
     if let Some(r) = st.relay.lock().unwrap().take() {
         r.stop();
     }
+    if let Some(p)=current_pool(){
+        let mut g=st.settings.lock().unwrap();
+        save_counters(&mut g,&p);
+        settings::save(&g);
+    }
 }
 
 fn tunnel_alive(st: &AppState) -> bool {
@@ -819,8 +830,24 @@ fn status(st: &AppState) -> Status {
         dropped_reason = "tunnel".into();
     }
 
-    let (ds, chosen, ready) = device_status(connected);
-    if connected && ds != "ready" {
+    let cfg = st.settings.lock().unwrap().clone();
+    let (ds, chosen, ready) = device_status(connected, &cfg);
+    if let Some(p) = current_pool().filter(|_| connected) {
+        reconcile(&p, &ready, cfg.udp);
+        // Keep the firewall closed while all selected physical sources are gone.
+        // A failed Internet probe alone must not block the probes needed for recovery.
+        let attached = p
+            .list()
+            .iter()
+            .any(|b| b.enabled.load(Ordering::Relaxed) && b.alive.load(Ordering::Relaxed) && !b.meter.exhausted());
+        if attached || !cfg.kill_switch {
+            if st.killed.load(Ordering::SeqCst) {
+                release_kill_switch(st);
+            }
+        } else if !st.killed.load(Ordering::SeqCst) && winfw::killswitch_on() {
+            st.killed.store(true, Ordering::SeqCst);
+        }
+    } else if connected && ds != "ready" {
         // phone unplugged / USB debugging turned off while connected
         if st.missing.fetch_add(1, Ordering::SeqCst) >= 1 {
             st.missing.store(0, Ordering::SeqCst);
@@ -830,7 +857,7 @@ fn status(st: &AppState) -> Status {
         }
     } else {
         st.missing.store(0, Ordering::SeqCst);
-        if connected && !socks_probe() {
+        if connected && !socks_probe_port(PORT) {
             // the user pressed "stop" on the phone: close the PC side as well
             if st.proxy_missing.fetch_add(1, Ordering::SeqCst) >= 1 {
                 st.proxy_missing.store(0, Ordering::SeqCst);
@@ -845,7 +872,10 @@ fn status(st: &AppState) -> Status {
     if dropped && st.expected.load(Ordering::SeqCst) {
         on_drop(st);
     }
-    let app_installed = ds == "ready" && app_installed_on_phone();
+    let app_installed = ds == "ready"
+        && (connected
+            || ready.iter().any(|d| d.adapter.is_some() && cfg.selected(&d.serial))
+            || app_installed_on_phone());
     Status {
         device_state: ds,
         device: chosen.map(|d| d.name),
@@ -891,8 +921,11 @@ fn spawn_tunnel(t2p: &Path, udp: bool) -> Result<Child, String> {
 /// Split-tunnel engine: our relay in front of the phone + sing-box deciding per program.
 fn start_split(st: &AppState, cfg: &Settings, pool: Arc<pool::Pool>) -> Result<Child, String> {
     let sb = find_tool("sing-box.exe")?;
-    let relay = relay::Relay::start(RELAY_PORT, pool)
+    let relay = relay::Relay::start(RELAY_PORT, pool.clone())
         .map_err(|e| format!("پورت {RELAY_PORT} آزاد نیست ({e}). برنامه دیگه‌ای ازش استفاده می‌کنه؟"))?;
+    for b in pool.list() {
+        relay.add_lane(&b).map_err(|e| format!("ساخت مسیر دانلود ممکن نشد {e}"))?;
+    }
     *st.relay.lock().unwrap() = Some(relay);
 
     let dir = settings::data_dir().unwrap_or_else(std::env::temp_dir);
@@ -953,7 +986,7 @@ fn launch_and_wait_proxy(secs: u64) -> bool {
     launch_phone(&serial);
     let deadline = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < deadline {
-        if socks_probe() {
+        if socks_probe_port(PORT) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -969,17 +1002,21 @@ fn connect(st: &AppState) -> Result<ConnectInfo, String> {
     if res.is_err() {
         st.expected.store(false, Ordering::SeqCst);
         kill_tunnel(st);
+        if current_pool().is_some(){stop_phone();}
         remove_forwards();
         geo_restore(st);
     }
     res
 }
 
-/// Connect through several phones at once. Each phone gets its own local ports; one relay in
-/// front of them hands every new connection to the phone with the fewest open connections.
 /// Get one phone ready: adb forwards, start its app, wait until its proxy answers.
 /// Returns (the phone, its UDP gateway works, its initial counters if supported).
 fn prepare_phone(d: &Dev, i: usize, udp: bool) -> Option<(pool::Backend, bool, Option<PhoneStats>)> {
+    if let Some(adapter) = d.adapter {
+        let b = pool::Backend::new(&d.serial, &d.name, POOL_SOCKS_BASE + i as u16, 0, udp);
+        *b.adapter.lock().unwrap() = Some(adapter);
+        return Some((b, udp, None));
+    }
     let installed = adb_on(&d.serial, &["shell", "pm", "path", PKG]).map(|o| o.contains("package:")).unwrap_or(false);
     if !installed {
         return None;
@@ -1016,39 +1053,59 @@ fn prepare_phone(d: &Dev, i: usize, udp: bool) -> Option<(pool::Backend, bool, O
 }
 
 fn connect_pool(st: &AppState, cfg: &Settings, set: Vec<Dev>) -> Result<ConnectInfo, String> {
-    let set: Vec<Dev> = set.into_iter().take(8).collect();
-    // prepare every phone at the same time (forward, start the app, wait for its proxy)
+    if set.len() > links::capacity() {
+        return Err(format!("ظرفیت هم‌زمان این سیستم {} منبعه. چند مورد رو خاموش کن", links::capacity()));
+    }
+    if cfg.geo_mode && set.iter().any(|d| d.adapter.is_some()) {
+        return Err("در حالت کشور فقط گوشی مجازه. اینترنت مستقیم ویندوز رو غیرفعال کن".into());
+    }
     let udp = cfg.udp;
-    let results: Vec<Option<(pool::Backend, bool, Option<PhoneStats>)>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = set.iter().enumerate().map(|(i, d)| sc.spawn(move || prepare_phone(d, i, udp))).collect();
-        hs.into_iter().map(|h| h.join().ok().flatten()).collect()
-    });
+    let mut results = Vec::new();
+    for (batch, ds) in set.chunks(6).enumerate() {
+        std::thread::scope(|sc| {
+            let tasks: Vec<_> =
+                ds.iter().enumerate().map(|(i, d)| sc.spawn(move || prepare_phone(d, batch * 6 + i, udp))).collect();
+            for task in tasks {
+                results.push(task.join().ok().flatten());
+            }
+        });
+    }
 
     let mut backends: Vec<pool::Backend> = Vec::new();
     let mut udp_any = false;
     let mut phone_outdated = false;
-    let mut baseline = StatsAcc::default();
-    for r in results.into_iter().flatten() {
-        udp_any |= r.1;
-        if let Some(stats) = r.2 {
-            baseline.ports.insert(r.0.socks, stats);
-        } else {
-            phone_outdated = true;
-        }
-        backends.push(r.0);
+    let baseline = StatsAcc::default();
+    for (b, ok, stats) in results.into_iter().flatten() {
+        links::init(&b, &cfg.source(&b.serial));
+        udp_any |= ok;
+        phone_outdated |= stats.is_none() && !b.serial.starts_with("win:");
+        backends.push(b);
     }
     if backends.is_empty() {
-        return Err("هیچ‌کدوم از گوشی‌ها آماده نشدن. اپ ShareNet نصب باشه و USB debugging روشن".into());
+        return Err("هیچ منبعی آماده نشد. برنامه گوشی و اتصال شبکه رو بررسی کن".into());
     }
     let pool = pool::Pool::new(backends, cfg.pool_sticky);
+    pool.profile.store(cfg.profile, Ordering::Relaxed);
+    if pool.alive_count() == 0 {
+        *POOL.lock().unwrap() = Some(pool);
+        return Err("همهٔ منابع به سقف مصرف رسیدن".into());
+    }
+    let unavailable = set.len() - pool.len();
+    let phone_ver = if set.iter().any(|d| d.adapter.is_none()) { phone_version() } else { None };
+    let ver = env!("CARGO_PKG_VERSION");
+    phone_outdated |= phone_ver.as_ref().is_some_and(|v| newer(ver, v));
+    let pc_outdated = phone_ver.as_ref().is_some_and(|v| newer(v, ver));
     *POOL.lock().unwrap() = Some(pool.clone());
 
     geo_protect(st)?;
     let child = start_split(st, cfg, pool)?;
-    let (info, notes) = activate_tunnel(st, cfg, child, baseline)?;
+    let (info, mut notes) = activate_tunnel(st, cfg, child, baseline)?;
+    if unavailable > 0 {
+        notes.push(format!("{unavailable} منبع آماده نشد. از قسمت منابع دوباره تلاش کن"));
+    }
     Ok(ConnectInfo {
         phone_outdated,
-        pc_outdated: false,
+        pc_outdated,
         ip: info.ip,
         country: info.country,
         country_code: info.code,
@@ -1062,22 +1119,30 @@ fn connect_pool(st: &AppState, cfg: &Settings, set: Vec<Dev>) -> Result<ConnectI
 fn phone_disable(serial: &str) {
     let Some(p) = current_pool() else { return };
     let Some(b) = p.get(serial) else { return };
-    if b.usable() && p.alive_count() <= 1 { return; }
+    if b.usable() && p.alive_count() <= 1 {
+        return;
+    }
     b.enabled.store(false, Ordering::SeqCst);
     p.drop_pins_to(serial);
     p.kill_flows_of(serial);
-    let _ = adb_on(serial, &["shell", "am", "broadcast", "-n", &format!("{PKG}/.StopReceiver"), "-a", &format!("{PKG}.STOP")]);
+    if serial.starts_with("win:") {
+        return;
+    }
+    let _ = adb_on(
+        serial,
+        &["shell", "am", "broadcast", "-n", &format!("{PKG}/.StopReceiver"), "-a", &format!("{PKG}.STOP")],
+    );
     clear_forwards(Some(serial));
 }
 
 // A failed parallel preparation leaves a hole. Pool indices are not port numbers.
 fn available_slot(p: &pool::Pool) -> Option<usize> {
     let phones = p.list();
-    (0..8).find(|i| phones.iter().all(|b| b.socks != POOL_SOCKS_BASE + *i as u16))
+    (0..links::capacity()).find(|i| phones.iter().all(|b| b.socks != POOL_SOCKS_BASE + *i as u16))
 }
 
 /// Bring a switched-off phone back, or add a phone that was plugged in after the connection began.
-fn phone_enable(serial: &str, udp: bool) -> Result<(), String> {
+fn phone_enable(st: &AppState, serial: &str, udp: bool) -> Result<(), String> {
     let Some(p) = current_pool() else {
         return Err("این اتصال با یه گوشی بالا اومده؛ گوشی جدید رو قبل از وصل شدن انتخاب کن".into());
     };
@@ -1085,26 +1150,40 @@ fn phone_enable(serial: &str, udp: bool) -> Result<(), String> {
     let Some(d) = scan.ready.iter().find(|d| d.serial == serial).cloned() else {
         return Err("این گوشی به کامپیوتر وصل نیست".into());
     };
+    let cfg = st.settings.lock().unwrap().clone();
+    if d.adapter.is_some() && (cfg.geo_mode || cfg.geo_active) {
+        return Err("اینترنت مستقیم با حالت کشور سازگار نیست".into());
+    }
     match p.get(serial) {
         Some(b) => {
             let idx = usize::from(b.socks - POOL_SOCKS_BASE);
             let Some((nb, udp_ok, _)) = prepare_phone(&d, idx, udp) else {
                 return Err("گوشی آماده نشد؛ اپ ShareNet نصب و USB debugging روشن باشه".into());
             };
+            if b.meter.lane.load(Ordering::Relaxed) == 0 {
+                let guard = st.relay.lock().unwrap();
+                guard.as_ref().ok_or("اتصال بسته شده")?.add_lane(&b).map_err(|e| e.to_string())?;
+            }
+            *b.adapter.lock().unwrap() = *nb.adapter.lock().unwrap();
+            b.meter.failures.store(0, Ordering::Relaxed);
             b.udp.store(nb.udp.load(Ordering::SeqCst) && udp_ok, Ordering::SeqCst);
             b.alive.store(true, Ordering::SeqCst);
             b.enabled.store(true, Ordering::SeqCst);
             Ok(())
         }
         None => {
-            if p.len() >= 8 {
-                return Err("حداکثر ۸ تا گوشی با هم کار می‌کنن".into());
-            }
             let idx = available_slot(&p).ok_or("پورت آزاد برای گوشی پیدا نشد")?;
             let Some((nb, _, _)) = prepare_phone(&d, idx, udp) else {
                 return Err("گوشی آماده نشد؛ اپ ShareNet نصب و USB debugging روشن باشه".into());
             };
-            p.add(nb);
+            links::init(&nb, &cfg.source(serial));
+            let b = p.add(nb);
+            let guard = st.relay.lock().unwrap();
+            let relay = guard.as_ref().ok_or("اتصال بسته شده")?;
+            if let Err(e) = relay.add_lane(&b) {
+                b.enabled.store(false, Ordering::Relaxed);
+                return Err(e.to_string());
+            }
             Ok(())
         }
     }
@@ -1152,21 +1231,18 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
     if split && cfg.blocked_apps.is_empty() {
         return Err("حالت Split tunneling روشنه ولی لیست برنامه‌ها خالیه. از «تنظیمات» برنامه اضافه کن".into());
     }
-    let (ds, _, ready) = device_status(false);
+    let (ds, _, ready) = device_status(false,&cfg);
     match ds.as_str() {
+        "choose"=> return Err("در بخش منابع، یک مسیر اینترنت فعال کن".into()),
         "unauthorized" => return Err("روی گوشی پیام «Allow USB debugging» را تایید کنید".into()),
         "ready" => {}
         _ => return Err("گوشی پیدا نشد. اول کابل USB و بعد USB debugging رو بررسی کن".into()),
     }
 
-    // several phones switched on in the picker: connect them all and spread the traffic
-    {
-        let set = chosen_set(&ready);
-        if set.len() >= 2 || (cfg.app_monitor && !set.is_empty()) {
-            if !cfg.app_monitor || set.len() >= 2 || find_tool("sing-box.exe").is_ok() {
-                return connect_pool(st, &cfg, set);
-            }
-        }
+    let set=chosen_set(&ready,&cfg);
+    if set.is_empty() {return Err("یک منبع اینترنت فعال کن".into());}
+    if find_tool("sing-box.exe").is_ok() || set.len()>1 || set[0].adapter.is_some() || cfg.source(&set[0].serial).cap_mb>0 {
+        return connect_pool(st,&cfg,set);
     }
 
     if !app_installed_on_phone() {
@@ -1178,7 +1254,7 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
     let udp_forwarded = cfg.udp && forward(&serial, UDP_PORT, UDP_PORT).is_ok();
 
     if !launch_and_wait_proxy(15) {
-        return Err("پروکسی روی گوشی بالا نیامد. اپ را روی گوشی باز کنید و «شروع» را بزنید".into());
+        return Err("پروکسی بالا نیامد. اپ را روی گوشی باز کنید و «شروع» را بزنید".into());
     }
 
     // An old phone app (from before stats / UDP existed) is never touched without the user's say-so:
@@ -1244,6 +1320,7 @@ fn connect_inner(st: &AppState) -> Result<ConnectInfo, String> {
 fn stop_phone() {
     if let Some(pool) = current_pool() {
         for b in pool.list().iter() {
+            if b.serial.starts_with("win:"){continue;}
             let _ = adb_on(&b.serial, &[
                 "shell", "am", "broadcast",
                 "-n", &format!("{PKG}/.StopReceiver"),
@@ -1574,10 +1651,7 @@ fn run_diagnostics(sh: &Shared) -> Vec<DiagRow> {
         rows.push(row(2, "دسترسی ادمین نداریم", "برنامه رو با دکمه «اجرا با دسترسی ادمین» دوباره باز کن"));
     }
 
-    let mut needed = vec!["adb.exe", "tun2proxy-bin.exe", "wintun.dll", "sharenet.apk"];
-    if matches!(cfg.split_mode, 1 | 2) {
-        needed.push("sing-box.exe");
-    }
+    let needed = vec!["adb.exe", "sing-box.exe", "wintun.dll", "sharenet.apk"];
     let missing: Vec<&str> = needed.into_iter().filter(|n| find_tool(n).is_err()).collect();
     if missing.is_empty() {
         rows.push(row(0, "فایل‌های برنامه سالمن", ""));
@@ -1589,12 +1663,13 @@ fn run_diagnostics(sh: &Shared) -> Vec<DiagRow> {
         ));
     }
 
-    let (ds, chosen, ready) = device_status(connected);
+    let (ds, chosen, ready) = device_status(connected,&cfg);
+    let direct=chosen.as_ref().is_some_and(|d|d.adapter.is_some());
     match ds.as_str() {
         "ready" => {
             let name = chosen.map(|d| d.name).unwrap_or_default();
-            let extra = if ready.len() > 1 { format!(" (از بین {} گوشی)", ready.len()) } else { String::new() };
-            rows.push(row(0, format!("گوشی پیدا شد: {name}{extra}"), ""));
+            let extra = if ready.len() > 1 { format!(" (از بین {} منبع)", ready.len()) } else { String::new() };
+            rows.push(row(0, format!("منبع پیدا شد: {name}{extra}"), ""));
         }
         "unauthorized" => rows.push(row(
             2,
@@ -1608,7 +1683,7 @@ fn run_diagnostics(sh: &Shared) -> Vec<DiagRow> {
         )),
     }
 
-    if ds == "ready" {
+    if ds == "ready" && !direct {
         if app_installed_on_phone() {
             rows.push(row(0, "اپ ShareNet روی گوشی نصبه", ""));
         } else {
@@ -1635,9 +1710,9 @@ fn run_diagnostics(sh: &Shared) -> Vec<DiagRow> {
 
     if connected {
         if socks_probe_port(primary_port()) {
-            rows.push(row(0, "پروکسی روی گوشی جواب می‌ده", ""));
+            rows.push(row(0, "پروکسی جواب می‌ده", ""));
         } else {
-            rows.push(row(2, "پروکسی روی گوشی جواب نمی‌ده", "اشتراک روی گوشی خاموش شده؛ یه بار قطع و دوباره وصل کن"));
+            rows.push(row(2, "پروکسی جواب نمی‌ده", "اشتراک روی گوشی خاموش شده؛ یه بار قطع و دوباره وصل کن"));
         }
         if cfg.udp {
             if udpgw_probe() {
@@ -1653,10 +1728,10 @@ fn run_diagnostics(sh: &Shared) -> Vec<DiagRow> {
             rows.push(row(1, "UDP توی تنظیمات خاموشه", "بازی آنلاین و تماس تصویری ممکنه کار نکنه"));
         }
         match network_info().ip {
-            Some(ip) => rows.push(row(0, format!("اینترنت از مسیر گوشی کار می‌کنه ({ip})"), "")),
+            Some(ip) => rows.push(row(0, format!("اینترنت از مسیر انتخابی کار می‌کنه ({ip})"), "")),
             None => rows.push(row(
                 2,
-                "از مسیر گوشی به اینترنت نرسیدیم",
+                "از مسیر انتخابی به اینترنت نرسیدیم",
                 "اینترنت یا VPN گوشی رو چک کن، بعد قطع و وصل کن",
             )),
         }
@@ -1773,7 +1848,7 @@ fn dl_ui_state(st: u8) -> i32 {
 /// The phones that can carry downloads right now: (name, local proxy port).
 fn dl_phones() -> Vec<(String, u16)> {
     match current_pool() {
-        Some(p) => p.list().iter().filter(|b| b.usable()).map(|b| (b.name.clone(), b.socks)).collect(),
+        Some(p) => p.list().iter().filter(|b| b.usable()).map(|b| (b.name.clone(), b.meter.lane.load(Ordering::Relaxed))).filter(|(_,port)|*port!=0).collect(),
         None => vec![("گوشی".to_string(), PORT)],
     }
 }
@@ -1908,6 +1983,7 @@ fn sync_settings_ui(ui: &MainWindow, s: &Settings) {
     ui.set_kill_switch(s.kill_switch);
     ui.set_udp_on(s.udp);
     ui.set_pool_sticky(s.pool_sticky);
+    ui.set_profile(s.profile.min(4) as i32);
     ui.set_dl_mode(s.dl_mode as i32);
     ui.set_dl_sort(s.dl_sort);
     ui.set_dl_dir_text(
@@ -1939,22 +2015,28 @@ fn update_settings(sh: &Shared, f: impl FnOnce(&mut Settings)) -> Settings {
 
 fn render(ui: &MainWindow) {
     let c = ui.get_connected();
-    ui.set_title_text(if c { "وصله" } else { "قطعه" }.into());
+    let waiting=c && current_pool().is_some_and(|p|p.alive_count()==0);
+    ui.set_waiting_for_source(waiting);
+    ui.set_title_text(if waiting {"در انتظار شبکه"} else if c { "وصله" } else { "قطعه" }.into());
     if !ui.get_busy() {
         ui.set_sub_text(
-            if c {
-                "کل کامپیوتر از اینترنت گوشی استفاده می‌کنه"
+            if waiting {
+                "منابع و سقف مصرف رو بررسی کن. اتصال خودکار دوباره تلاش می‌کنه"
+            } else if c {
+                "اتصال‌های جدید بین منابع فعال پخش می‌شن"
             } else {
-                "گوشی رو با کابل وصل کن و دکمه رو بزن"
+                "منابع اینترنت رو انتخاب کن و دکمه رو بزن"
             }
             .into(),
         );
     }
-    if !c {
+    if !c || waiting {
         if ui.get_ip_busy() || ui.get_ip_visible() {
             ui.set_ip_request(ui.get_ip_request().wrapping_add(1));
         }
         ui.set_ip_busy(false);
+        ui.set_total_rate("0 B/s".into());
+        if !c { sync_model(ui.get_speed_history(),vec![0.0f32;60]); ui.set_peak_text("0 B/s".into()); }
         ui.set_down_text("0 B/s".into());
         ui.set_up_text("0 B/s".into());
         ui.set_ip_visible(false);
@@ -1994,6 +2076,12 @@ fn show_gate(ui: &MainWindow, kind: &str) {
                     "توی پیام «Allow USB debugging?» تیک «Always allow» رو بزن و Allow رو بزن",
                 ],
             ),
+            "choose" => (
+                "⇄",
+                "منبع اینترنت رو انتخاب کن",
+                "از منوی منابع، وای‌فای، کابل شبکه یا مودم رو فعال کن. برای استفاده از اینترنت گوشی هم می‌تونی کابل USB رو وصل کنی.",
+                vec!["فقط منابع مورد اعتماد رو انتخاب کن", "به خانه برگرد و دکمهٔ اتصال رو بزن"],
+            ),
             "no_app" => (
                 "↓",
                 "برنامه روی گوشی نصب نیست",
@@ -2026,20 +2114,23 @@ fn show_gate(ui: &MainWindow, kind: &str) {
 
 fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
     *sh.devs.lock().unwrap() = s.devices.clone();
+    let recovered = ui.get_connected() && ui.get_waiting_for_source() && s.pool_size > 0 && s.connected;
     ui.set_connected(s.connected);
+    if recovered {ui.invoke_ip_refresh();}
     ui.set_dev_ok(s.device_state == "ready");
     ui.set_kill_active(s.kill_active);
 
     // a phone is "on" when it takes part in the next (or the current) connection
     let in_use: Vec<String> = match current_pool() {
         Some(p) => p.list().iter().filter(|b| b.enabled.load(Ordering::SeqCst)).map(|b| b.serial.clone()).collect(),
-        None => chosen_set(&s.devices).into_iter().map(|d| d.serial).collect(),
+        None => chosen_set(&s.devices,&sh.st.settings.lock().unwrap()).into_iter().map(|d| d.serial).collect(),
     };
     let chips: Vec<DeviceItem> = s
         .devices
         .iter()
         .map(|d| DeviceItem { name: d.name.clone().into(), selected: in_use.contains(&d.serial) })
         .collect();
+    ui.set_has_direct(s.devices.iter().any(|d|d.adapter.is_some()));
     sync_model(ui.get_devices(), chips);
 
     if s.dropped {
@@ -2070,14 +2161,17 @@ fn apply_status(ui: &MainWindow, sh: &Shared, s: Status) {
         }
         ui.set_phone_text(
             match &s.device {
-                _ if s.pool_size > 1 => format!("وصله: {} گوشی با هم", s.pool_size),
+                _ if s.pool_size > 1 => format!("وصله: {} منبع با هم", s.pool_size),
+                _ if s.connected && current_pool().is_some() && s.pool_size==0 => "در انتظار اینترنت".into(),
                 Some(d) => d.clone(),
                 None => "وصله".to_string(),
             }
             .into(),
         );
     } else if on_main {
-        if s.device_state == "unauthorized" {
+        if s.device_state == "choose" {
+            show_gate(ui,"choose");
+        } else if s.device_state == "unauthorized" {
             show_gate(ui, "unauthorized");
         } else if s.device_state == "ready" {
             show_gate(ui, "no_app");
@@ -2589,12 +2683,14 @@ fn phone_item(r: &phones::PhoneRow, usable: usize, pooled: bool, idle: bool) -> 
         can_off: false,
         can_on: false,
         action_text: "".into(),
+        traffic: ((r.down_rate+r.up_rate) / 1048576.0).sqrt().min(4.0) as f32,
+        ..Default::default()
     };
     if idle {
         // not connected: the phone is on or off for the next connection
         if r.state == 4 {
             it.state_text = "برای اتصال بعدی استفاده می‌شه".into();
-            it.can_off = usable > 1;
+            it.can_off = true;
             it.action_text = "غیرفعال".into();
         } else {
             it.state_text = "برای اتصال بعدی استفاده نمی‌شه".into();
@@ -2611,6 +2707,10 @@ fn phone_item(r: &phones::PhoneRow, usable: usize, pooled: bool, idle: bool) -> 
         1 => {
             it.can_on = true;
             it.action_text = "وصل کن".into();
+        }
+        2 if pooled => {
+            it.can_off=true;
+            it.action_text="غیرفعال".into();
         }
         3 if pooled => {
             it.can_on = true;
@@ -2640,38 +2740,73 @@ fn phone_app_item(a: &phones::AppRow, pooled: bool) -> PhoneApp {
 fn spawn_phones_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
     std::thread::spawn(move || {
         let mut mon = phones::Monitor::default();
+        let mut previous = std::sync::Weak::<pool::Pool>::new();
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let devs = sh.devs.lock().unwrap().clone();
             let connected = tunnel_alive(&sh.st);
-            let (items, apps, note) = if connected {
+            let settings = sh.st.settings.lock().unwrap().clone();
+            let (mut items, apps, note) = if connected {
                 let pool = current_pool();
                 let plugged: Vec<(String, String)> = devs.iter().map(|d| (d.serial.clone(), d.name.clone())).collect();
                 let single: Option<(String, String)> = if pool.is_none() {
                     let sel = SELECTED.lock().unwrap().clone().unwrap_or_default();
-                    let name = devs.iter().find(|d| d.serial == sel).map(|d| d.name.clone()).unwrap_or_else(|| "گوشی".into());
+                    let name =
+                        devs.iter().find(|d| d.serial == sel).map(|d| d.name.clone()).unwrap_or_else(|| "گوشی".into());
                     Some((sel, name))
                 } else {
                     None
                 };
                 if let Some(p) = &pool {
-                    phones::resolve_flows(p);
+                    if !previous.ptr_eq(&Arc::downgrade(p)) {
+                        mon.reset();
+                        previous = Arc::downgrade(p);
+                    }
+                    if settings.app_monitor {
+                        phones::resolve_flows(p);
+                    }
                 }
+                let by_port: std::collections::HashMap<_, _> =
+                    pool.as_ref().map(|p| p.list().into_iter().map(|b| (b.socks, b)).collect()).unwrap_or_default();
                 let snap = mon.sample(
                     pool.as_deref(),
                     single.as_ref().map(|(s, n)| (s.as_str(), n.as_str(), PORT)),
                     &plugged,
-                    &|port| fetch_stats_port(port).map(|s| phones::Counters { up: s.up, down: s.down, active: s.active }),
+                    &|port| {
+                        if let Some(b) = by_port.get(&port) {
+                            return Some(phones::Counters {
+                                up: b.meter.up.load(Ordering::Relaxed),
+                                down: b.meter.down.load(Ordering::Relaxed),
+                                active: b.active.load(Ordering::Relaxed) as u32,
+                            });
+                        }
+                        fetch_stats_port(port).map(|s| phones::Counters { up: s.up, down: s.down, active: s.active })
+                    },
                 );
+                if let Some(p) = &pool {
+                    for r in &snap.rows {
+                        if let Some(b) = p.get(&r.serial) {
+                            b.meter.speed.store(r.down_rate as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
                 let pooled = pool.is_some();
                 let usable = snap.rows.iter().filter(|r| r.state == 0).count();
                 let items: Vec<PhoneItem> = snap.rows.iter().map(|r| phone_item(r, usable, pooled, false)).collect();
-                let apps: Vec<PhoneApp> = snap.apps.iter().map(|a| phone_app_item(a, pooled)).collect();
-                let note = if pooled { String::new() } else { "این اتصال با یه گوشی و بدون گزارش برنامه‌ها بالا اومده. با چند گوشی یا با روشن‌کردن «دیدن مصرف هر برنامه» از اتصال بعدی همه‌چیز فعاله".to_string() };
+                let apps: Vec<PhoneApp> = if settings.app_monitor {
+                    snap.apps.iter().map(|a| phone_app_item(a, pooled)).collect()
+                } else {
+                    Vec::new()
+                };
+                let note = if pooled {
+                    String::new()
+                } else {
+                    "این اتصال با یک گوشی و بدون گزارش برنامه‌ها بالا اومده. با چند گوشی یا با روشن‌کردن «دیدن مصرف هر برنامه» از اتصال بعدی همه‌چیز فعاله".to_string()
+                };
                 (items, apps, note)
             } else {
                 mon.reset();
-                let chosen: Vec<String> = chosen_set(&devs).into_iter().map(|d| d.serial).collect();
+                let chosen: Vec<String> = chosen_set(&devs, &settings).into_iter().map(|d| d.serial).collect();
                 let rows: Vec<phones::PhoneRow> = devs
                     .iter()
                     .map(|d| phones::PhoneRow {
@@ -2685,7 +2820,11 @@ fn spawn_phones_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
                 let items: Vec<PhoneItem> = rows.iter().map(|r| phone_item(r, usable, false, true)).collect();
                 (items, Vec::new(), String::new())
             };
+            let shared = sh.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
+                // A click may have changed the shares while this sample was in flight.
+                let latest = shared.st.settings.lock().unwrap().clone();
+                sources::decorate(&mut items, &latest, current_pool().as_deref());
                 sync_model(ui.get_phones(), items);
                 sync_model(ui.get_phone_apps(), apps);
                 if !PHONE_BUSY.load(Ordering::SeqCst) {
@@ -2694,6 +2833,12 @@ fn spawn_phones_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
             });
         }
     });
+}
+
+fn save_counters(cfg: &mut Settings, p: &pool::Pool) {
+    for b in p.list() {
+        cfg.sources.entry(b.serial.clone()).or_default().used = b.meter.used.load(Ordering::Relaxed);
+    }
 }
 
 fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
@@ -2706,6 +2851,7 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
         let mut last_tick: Option<Instant> = None;
         let mut sec_acc = 0.0f64;
         let mut acc = StatsAcc::default();
+        let mut history = [0.0f32; 60];
         loop {
             std::thread::sleep(Duration::from_secs(1));
             if !tunnel_alive(&sh.st) {
@@ -2726,6 +2872,7 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
             }
             if let Some(initial) = sh.st.baseline.lock().unwrap().take() {
                 acc = initial;
+                history.fill(0.0);
                 last = None;
                 last_ip = Instant::now();
                 last_tick = None;
@@ -2758,6 +2905,7 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
 
             let snap = {
                 let mut g = sh.st.settings.lock().unwrap();
+                if let Some(p) = current_pool() { save_counters(&mut g, &p); }
                 if du != 0 || dd != 0 {
                     g.used_bytes = g.used_bytes.saturating_add(du.saturating_add(dd));
                     usage::add(du, dd, 0);
@@ -2802,6 +2950,12 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
                 continue;
             }
 
+            history.rotate_left(1);
+            history[59] = (up_rate + down_rate) as f32;
+            let peak = history.iter().copied().fold(0.0f32, f32::max);
+            let graph = history.map(|v| v / peak.max(1.0));
+            let high = fmt_rate(peak as f64);
+            let combined = fmt_rate(up_rate + down_rate);
             let down_t = fmt_rate(down_rate);
             let up_t = fmt_rate(up_rate);
             let used_t = fmt_bytes(up.saturating_add(down));
@@ -2816,6 +2970,9 @@ fn spawn_stats_thread(weak: Weak<MainWindow>, sh: Arc<Shared>) {
                 if !ui.get_connected() {
                     return;
                 }
+                sync_model(ui.get_speed_history(), graph.to_vec());
+                ui.set_peak_text(high.into());
+                ui.set_total_rate(combined.into());
                 ui.set_down_text(down_t.into());
                 ui.set_up_text(up_t.into());
                 ui.set_used_text(used_t.into());
@@ -3157,17 +3314,10 @@ fn main() {
             let devs = sh.devs.lock().unwrap().clone();
             let Some(d) = devs.get(i as usize) else { return };
             {
-                // tap = switch this phone on or off (at least one stays on)
-                let mut ex = EXCLUDED.lock().unwrap();
-                if let Some(pos) = ex.iter().position(|x| x == &d.serial) {
-                    ex.remove(pos);
-                } else {
-                    let others = devs.iter().filter(|x| x.serial != d.serial && !ex.contains(&x.serial)).count();
-                    if others == 0 {
-                        return;
-                    }
-                    ex.push(d.serial.clone());
-                }
+                update_settings(&sh,|cfg|{
+                    let selected=cfg.selected(&d.serial);
+                    cfg.sources.entry(d.serial.clone()).or_default().enabled=Some(!selected);
+                });
             }
             let weak = weak.clone();
             let sh = sh.clone();
@@ -3256,6 +3406,8 @@ fn main() {
     ui.set_devices(ModelRc::new(VecModel::from(Vec::<DeviceItem>::new())));
     ui.set_phones(ModelRc::new(VecModel::from(Vec::<PhoneItem>::new())));
     ui.set_phone_apps(ModelRc::new(VecModel::from(Vec::<PhoneApp>::new())));
+    sources::bind(&ui, &sh);
+    ui.set_speed_history(ModelRc::new(VecModel::from(vec![0.0f32;60])));
     ui.on_open_phones(|| {});
     ui.on_phone_off({
         let weak = ui.as_weak();
@@ -3268,16 +3420,13 @@ fn main() {
                 std::thread::spawn(move || {
                     let _guard = sh.st.operation.lock().unwrap();
                     phone_disable(&serial);
+                    if current_pool().and_then(|p|p.get(&serial)).is_some_and(|b|!b.enabled.load(Ordering::Relaxed)){
+                        update_settings(&sh,|cfg|cfg.sources.entry(serial).or_default().enabled=Some(false));
+                    }
                 });
                 return;
             }
-            // not connected: this phone is left out of the next connection (one always stays in)
-            let devs = sh.devs.lock().unwrap().clone();
-            let mut ex = EXCLUDED.lock().unwrap();
-            let others = devs.iter().filter(|x| x.serial != serial && !ex.contains(&x.serial)).count();
-            if others > 0 && !ex.contains(&serial) {
-                ex.push(serial);
-            }
+            update_settings(&sh,|cfg|cfg.sources.entry(serial).or_default().enabled=Some(false));
         }
     });
     ui.on_phone_on({
@@ -3287,20 +3436,22 @@ fn main() {
             let serial = serial.to_string();
             let ui = weak.unwrap();
             if !ui.get_connected() {
-                EXCLUDED.lock().unwrap().retain(|s| s != &serial);
+                update_settings(&sh,|cfg|cfg.sources.entry(serial).or_default().enabled=Some(true));
                 return;
             }
             if PHONE_BUSY.swap(true, Ordering::SeqCst) {
                 return;
             }
-            ui.set_phones_note("دارم گوشی رو آماده می‌کنم، چند ثانیه صبر کن…".into());
+            ui.set_phones_note("در حال آماده‌سازی منبع…".into());
             let weak = weak.clone();
             let udp = sh.st.settings.lock().unwrap().udp;
             let sh = sh.clone();
             std::thread::spawn(move || {
                 let res = {
                     let _guard = sh.st.operation.lock().unwrap();
-                    phone_enable(&serial, udp)
+                    phone_enable(&sh.st,&serial, udp).inspect(|_|{
+                        update_settings(&sh,|cfg|cfg.sources.entry(serial.clone()).or_default().enabled=Some(true));
+                    })
                 };
                 PHONE_BUSY.store(false, Ordering::SeqCst);
                 let _ = weak.upgrade_in_event_loop(move |ui| match res {
@@ -3332,6 +3483,7 @@ fn main() {
         let weak = ui.as_weak();
         let sh = sh.clone();
         move |v| {
+            if let Some(p)=current_pool(){p.sticky.store(v,Ordering::Relaxed);}
             let snap = update_settings(&sh, |s| s.pool_sticky = v);
             sync_settings_ui(&weak.unwrap(), &snap);
         }
@@ -3852,6 +4004,7 @@ fn main() {
             }
             std::thread::sleep(Duration::from_millis(2500));
         });
+        sources::spawn_health(sh.clone());
         spawn_stats_thread(ui.as_weak(), sh.clone());
         spawn_phones_thread(ui.as_weak(), sh.clone());
         spawn_dl_thread(sh.clone());

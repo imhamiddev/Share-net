@@ -32,7 +32,7 @@ If a VPN is running on the phone, make sure its rules include ShareNet. Check th
 - **Data cap:** set a limit in Settings. ShareNet warns you at 80% and disconnects at the limit.
 - **Kill switch** uses Windows Firewall to block outbound traffic when ShareNet detects a dropped connection. Detection takes time, and traffic can escape before the rule is active. Use **Normal internet** to release the rule.
 - **Split tunneling** lets you route selected programs through the phone or exclude them. Select their `.exe` files in Programs. The rules apply on the next connection and use sing-box.
-- **Multiple phones** can share the workload. ShareNet distributes new connections among selected phones. The download manager can split a file across phones when the server supports byte ranges.
+- **Internet sources** can include Android phones, Wi-Fi, Ethernet and Windows cellular adapters. ShareNet assigns each new connection to one path. Its download manager can split a file across paths when the server supports byte ranges.
 - **Country mode** changes Windows time zone, region, browser policies and network settings for the session. It overrides split tunneling on connection. Disconnect before switching modes. After a crash, reopen ShareNet with administrator rights to retry restoring saved settings.
 - **Diagnostics:** check everything with one button and save a report.
 - **Windows tray:** close the window to the tray and the connection stays up.
@@ -55,11 +55,33 @@ To use the phone's VPN, turn it on before connecting. To disconnect, press the s
   <img src="./assets/readme/05-requirements.svg" alt="Requirements: Windows 10 or 11 64-bit, Android 7.0 or newer, a USB data cable." width="100%">
 </p>
 
+## Combining Internet sources
+
+Open **منابع** in the Windows app. ShareNet detects authorized ADB phones and active IPv4 adapters, including Wi-Fi, Ethernet, WWAN and PPP. A USB modem can appear as Ethernet. Windows must already recognize the modem and establish its connection. Android phones need ShareNet running or available for ADB startup. The Windows app uses the bundled sing-box engine.
+
+1. Enable the paths you trust. **PC network adapters start off.** They use the PC's public IP and can bypass a VPN on a phone. Selection and quotas follow the adapter GUID across Wi-Fi networks. Turn the adapter off before joining an untrusted network. Country mode disallows direct Windows paths.
+2. Use **+** and **−** to change a source’s target share in five-point steps. Other active weights are rescaled. A source can also be turned off. Use **سقف** to cycle quota presets and **صفر کردن** to reset that source’s saved usage. Counters measure both directions at the ShareNet relay. Carriers can count protocol overhead, other apps and probes separately.
+3. Connect from Home. For one large file, open **دانلود → تنظیمات** and select **همهٔ منابع روی یک فایل**. The server must support HTTP ranges and access from multiple addresses. With **هر منبع یک فایل**, independent files can run in parallel. A single ordinary TCP connection stays on one network.
+4. Check **منابع** for the last minute of combined traffic and each link’s rates, open connections, saved data usage and latency. The IP on Home represents one selected path. Other paths can have different public IPs.
+
+| Profile | How it chooses a path |
+|---|---|
+| متعادل | Weighted rotation across new connections and download pieces |
+| دانلود | More work for sources with higher recent throughput |
+| وب‌گردی | Stable destination affinity for TCP to reduce login changes |
+| استریم | Throughput and latency together |
+| بازی | Favors the best latency score for new connections and UDP associations |
+
+Percentages are scheduling targets. Different flow sizes, server limits, weak links, profile choices and app pins change the observed byte share. Two paths sharing the same upstream cannot double its bandwidth. No external bonding server is used.
+
+Latency is measured with a TCP connection to 1.1.1.1 on port 443, falling back to 8.8.8.8. Networks that filter both probes may appear offline. After three missed checks a source is skipped until a successful check. Reconnecting a previously selected USB phone or restoring its Windows adapter makes it eligible again. Established connections may need to reopen. A split download waits up to one minute for a missing path if all paths disappear, then pauses with completed pieces retained in the running app. After a quota stop or a longer outage, resume from the queue.
+
+The source limit scales with available CPU parallelism and the disjoint port ranges. The built-in download manager also limits concurrent workers. New devices discovered during a session can be added from **منابع**. A running download uses the sources present at its start. Pause and resume to refresh the list.
+
 ## Requirements
 
 - Windows 10 or 11 (64-bit)
-- Android 7 or newer
-- A USB **data** cable (charge-only cables do not work)
+- For phone sharing, Android 7 or newer and a USB **data** cable. Windows network adapters can also be used on their own.
 
 ## Good to know
 
@@ -85,4 +107,4 @@ To use the phone's VPN, turn it on before connecting. To disconnect, press the s
 
 - Android uses JDK 17, Gradle 8.9, Android SDK 34 and Build Tools 34.0.0. Run `gradle assembleDebug testDebugUnitTest lintDebug` in `android/`. Debug builds have a different signing key from official releases.
 - Desktop uses stable Rust. Run `cargo test --locked` in `desktop/`. Tests use local sockets and Slint’s software renderer. Set `SHARENET_TEST_FRAMES` to an existing directory to save home screen renders.
-- For a device check, use a Windows PC with the bundled helpers and an Android phone. Check authorization, start and stop from both ends, cable removal, reconnect, the firewall release button and restoration of the original time zone after disconnect. With two phones, unplug one during a multi-part download and compare the completed file with the original.
+- For a device check, use a Windows PC with the bundled helpers and an Android phone. Check authorization, start and stop from both ends, cable removal, reconnect, the firewall release button and restoration of the original time zone after disconnect. With two phones, unplug one during a multi-part download and compare the completed file with the original. Repeat with one phone and a Windows adapter. Verify individual egress addresses, quota cutoff, unplug and recovery, and manual disconnect. Check both the tunnel and the original Windows routes after disconnect.

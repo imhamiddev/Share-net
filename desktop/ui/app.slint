@@ -26,78 +26,67 @@ global Pal {
     out property <color> info-text: dark ? #FFB878 : #9A4A06;
 }
 
-component PrimaryButton inherits Rectangle {
+// Keep the hit target fixed while the button face responds to the pointer.
+component MotionButton inherits Rectangle {
     in property <string> text;
     in property <bool> enabled: true;
+    in property <bool> attention: false;
+    in property <bool> primary: false;
+    in property <bool> outlined: false;
     callback clicked;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    opacity: root.enabled ? 1 : 0.55;
+    animate opacity { duration: 140ms; }
+    property <length> inset: ta.pressed && root.enabled ? 2px : 0px;
+    animate inset { duration: 100ms; easing: ease-out; }
+    Rectangle {
+        x: root.inset;
+        y: root.inset;
+        width: parent.width - 2 * root.inset;
+        height: parent.height - 2 * root.inset;
+        border-radius: self.height / 2;
+        border-width: 1px;
+        border-color: root.attention ? Pal.err-text : (root.outlined ? Pal.line : transparent);
+        background: root.attention ? Pal.err-bg
+            : root.primary ? (ta.has-hover ? #ff903e : Pal.acc)
+            : root.outlined ? (ta.has-hover ? Pal.soft : Pal.card)
+            : ta.has-hover ? Pal.soft-hi : Pal.soft;
+        animate background, border-color { duration: 155ms; easing: ease-out; }
+    }
+    Text {
+        y: root.inset / 2;
+        height: parent.height;
+        text: root.text;
+        color: root.attention ? Pal.err-text : (root.primary ? Pal.on-acc : (root.outlined ? Pal.mute : Pal.lo));
+        animate color { duration: 120ms; }
+        font-size: root.primary ? 15px : (root.outlined ? 14px : 12.5px);
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PrimaryButton inherits MotionButton {
     height: 54px;
     min-width: 240px;
-    border-radius: 27px;
-    background: Pal.acc;
-    opacity: !root.enabled ? 0.55 : (ta.pressed ? 0.82 : (ta.has-hover ? 0.93 : 1.0));
-    animate opacity { duration: 120ms; }
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-    Text {
-        text: root.text;
-        color: Pal.on-acc;
-        font-size: 15px;
-        font-weight: 700;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
+    primary: true;
 }
 
-component GhostButton inherits Rectangle {
-    in property <string> text;
-    callback clicked;
+component GhostButton inherits MotionButton {
     height: 50px;
-    border-radius: 25px;
-    border-width: 1px;
-    border-color: Pal.line;
-    background: ta.pressed ? Pal.soft-hi : (ta.has-hover ? Pal.soft : Pal.card);
-    animate background { duration: 150ms; }
-    ta := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-    Text {
-        text: root.text;
-        color: Pal.mute;
-        font-size: 14px;
-        font-weight: 700;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
+    outlined: true;
 }
 
-component SoftButton inherits Rectangle {
-    in property <string> text;
-    in property <bool> enabled: true;
-    callback clicked;
+component SoftButton inherits MotionButton {
     height: 34px;
     width: 96px;
-    border-radius: 17px;
-    background: ta.has-hover ? Pal.soft-hi : Pal.soft;
-    animate background { duration: 150ms; }
-    opacity: !root.enabled ? 0.55 : (ta.pressed ? 0.8 : 1.0);
-    animate opacity { duration: 120ms; }
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-    Text {
-        text: root.text;
-        color: Pal.lo;
-        font-size: 12.5px;
-        font-weight: 700;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
 }
 
 export struct DiagItem { state: int, title: string, hint: string }
@@ -556,6 +545,10 @@ component NavItem inherits Rectangle {
 
 
 export struct PhoneItem {
+    traffic: float,
+    adjustable: bool,
+    share-percent: float,
+    limit: string,
     serial: string,
     name: string,
     // 0 = carrying the connection, 1 = switched off, 2 = lost, 3 = plugged in but not in this connection,
@@ -612,13 +605,24 @@ component PhoneStatCell inherits Rectangle {
 component PhoneCard inherits Rectangle {
     in property <PhoneItem> p;
     callback off();
+    callback setting(int);
     callback on();
+    property <bool> confirm-reset: false;
+    property <string> source-key: root.p.serial;
+    changed source-key => { root.confirm-reset = false; }
+    Timer {
+        interval: 3200ms;
+        running: root.confirm-reset;
+        triggered => { root.confirm-reset = false; }
+    }
+    property <float> shown-share: Math.max(0, root.p.share-percent);
+    animate shown-share { duration: 260ms; easing: ease-out; }
     property <float> appear: 0;
     property <bool> live: root.p.state == 0;
     opacity: root.appear;
     animate appear { duration: 260ms; easing: ease-out; }
     init => { root.appear = 1; }
-    height: root.live ? 122px : 70px;
+    height: root.live ? 186px : 114px;
     animate height { duration: 220ms; easing: ease-in-out; }
     clip: true;
     background: Pal.card;
@@ -660,6 +664,7 @@ component PhoneCard inherits Rectangle {
                 }
                 Text {
                     text: "\u{200F}" + root.p.state-text;
+                    overflow: elide;
                     font-size: 11.5px;
                     color: root.p.state == 2 ? Pal.err-text : Pal.mute;
                     horizontal-alignment: right;
@@ -674,8 +679,23 @@ component PhoneCard inherits Rectangle {
                     background: root.p.state == 0 ? #3DDC84 : (root.p.state == 2 ? Pal.err-text : (root.p.state == 4 ? Pal.acc : Pal.dot-off));
                     animate background { duration: 300ms; }
                     // a calm pulse while the phone is carrying traffic
-                    opacity: root.p.state == 0 ? 0.65 + 0.35 * Math.abs(Math.sin(180deg * (animation-tick() / 1.4s))) : 1.0;
+                    opacity: root.p.state == 0 && root.p.traffic > 0.01 ? 0.65 + 0.35 * Math.abs(Math.sin(180deg * (animation-tick() / 1.4s))) : 1.0;
                 }
+            }
+        }
+        if root.live : Rectangle {
+            height: 6px;
+            border-radius: 3px;
+            background: Pal.soft;
+            clip: true;
+            if root.p.traffic > 0.01 : Rectangle {
+                // Vary the trail length while keeping the clock independent of speed samples.
+                width: parent.width * (0.10 + 0.065 * root.p.traffic);
+                animate width { duration: 380ms; easing: ease-out; }
+                height: 6px;
+                border-radius: 3px;
+                x: (parent.width + self.width) * Math.mod(animation-tick() / 1.6s, 1.0) - self.width;
+                background: @linear-gradient(90deg, transparent, Pal.acc);
             }
         }
         if root.live : HorizontalLayout {
@@ -685,6 +705,52 @@ component PhoneCard inherits Rectangle {
             PhoneStatCell { label: "آپلود"; value: root.p.up; }
             PhoneStatCell { label: "مصرف"; value: root.p.used; }
             PhoneStatCell { label: "اتصال باز"; value: root.p.conns; }
+        }
+        HorizontalLayout {
+            height: 34px;
+            spacing: 6px;
+            SoftButton {
+                width: 94px;
+                attention: root.confirm-reset;
+                text: root.confirm-reset ? "تأیید؟" : "صفر کردن";
+                clicked => {
+                    if (root.confirm-reset) { root.setting(2); }
+                    root.confirm-reset = !root.confirm-reset;
+                }
+            }
+            SoftButton {
+                width: 109px;
+                text: "سقف  \u{200E}" + root.p.limit;
+                clicked => { root.setting(1); root.confirm-reset = false; }
+            }
+            Text {
+                text: root.live ? "" : root.p.used;
+                color: Pal.mute; font-size: 11px;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+            SoftButton { width: 34px; text: "−"; enabled: root.p.adjustable; clicked => { root.setting(-5); } }
+            Rectangle {
+                width: 48px;
+                Text {
+                    height: parent.height - 4px;
+                    text: root.p.share-percent < 0 ? "—" : Math.round(root.shown-share) + "%";
+                    color: Pal.text; font-size: 14px; font-weight: 700;
+                    horizontal-alignment: center; vertical-alignment: center;
+                }
+                if root.p.share-percent >= 0 : Rectangle {
+                    y: parent.height - 4px; height: 3px;
+                    border-radius: 1.5px; background: Pal.dot-off;
+                    Rectangle {
+                        x: 0px; width: parent.width * root.shown-share / 100;
+                        border-radius: 1.5px; background: Pal.acc;
+                    }
+                }
+            }
+            SoftButton { width: 34px; text: "+"; enabled: root.p.adjustable; clicked => { root.setting(5); } }
+            Text { text: "سهم"; font-size: 12px; color: Pal.mute; vertical-alignment: center; }
         }
     }
 }
@@ -998,6 +1064,14 @@ export component MainWindow inherits Window {
 
     // several phones: keep every site on the same phone (the same IP)
 
+    in-out property <bool> waiting-for-source: false;
+    in-out property <bool> has-direct: false;
+    in-out property <int> profile: 0;
+    in-out property <[float]> speed-history: [];
+    in-out property <string> peak-text: "0 B/s";
+    in-out property <string> total-rate: "0 B/s";
+    callback profile-selected(int);
+    callback source-setting(string,int);
     in-out property <[PhoneItem]> phones: [];
     in-out property <[PhoneApp]> phone-apps: [];
     in-out property <string> phones-note: "";
@@ -1178,8 +1252,8 @@ export component MainWindow inherits Window {
                     }
                 }
                 NavItem {
-                    icon: "M8 3 H16 V21 H8 Z M11 18 H13";
-                    label: "گوشی‌ها";
+                    icon: "M3 3 H9 V9 H3 Z M15 3 H21 V9 H15 Z M9 16 H15 V22 H9 Z M6 9 V12 H18 V9 M12 12 V16";
+                    label: "منابع";
                     active: root.view == 7;
                     clicked => {
                         root.view = 7;
@@ -1528,7 +1602,7 @@ export component MainWindow inherits Window {
                                     Text {
                                         text: root.ip-visible
                                             ? (root.ip-country != "" ? "\u{200F}" + root.ip-country : "\u{200F}" + "آیپی تو")
-                                            : "\u{200F}" + (root.ip-busy ? "در حال دریافت آی‌پی…" : root.connected ? "آی‌پی پیدا نشد" : "گوشی");
+                                            : "\u{200F}" + (root.waiting-for-source ? "منبع فعال نیست" : root.ip-busy ? "در حال دریافت آی‌پی…" : root.connected ? "آی‌پی پیدا نشد" : "منبع اینترنت");
                                         color: Pal.text;
                                         font-size: 15px;
                                         font-weight: 700;
@@ -1569,7 +1643,7 @@ export component MainWindow inherits Window {
                         }
 
                         // choose the phone when several are plugged in
-                        if root.devices.length > 1 : HorizontalLayout {
+                        if root.devices.length == 2 && !root.connected && !root.has-direct : HorizontalLayout {
                             spacing: 6px;
                             alignment: center;
                             for d[i] in root.devices : Chip {
@@ -1580,7 +1654,7 @@ export component MainWindow inherits Window {
                             }
                         }
                         if root.devices.length > 1 && !root.connected : Text {
-                            text: "\u{200F}" + "گوشی‌های روشن با هم کار می‌کنن و اتصال‌ها بینشون پخش می‌شه (برای خاموش‌کردن یکی، روش بزن)";
+                            text: "\u{200F}" + "برای انتخاب اینترنت و تغییر سهم هر مسیر به «منابع» برو";
                             font-size: 11.5px;
                             color: Pal.mute;
                             wrap: word-wrap;
@@ -1619,7 +1693,7 @@ export component MainWindow inherits Window {
                             }
                         }
                         Text {
-                            text: "\u{200F}" + (root.connected ? "مصرف این اتصال  ·  " + root.used-text : "USB debugging روشن باشه");
+                            text: "\u{200F}" + (root.connected ? "مصرف این اتصال  ·  " + root.used-text : "تنظیم اتصال در بخش منابع");
                             color: Pal.mute;
                             font-size: 12px;
                             horizontal-alignment: center;
@@ -1629,14 +1703,14 @@ export component MainWindow inherits Window {
 
                     if root.shown == 6 : Page {
                         Text {
-                            text: "\u{200F}" + "دانلود با چند گوشی";
+                            text: "\u{200F}" + "دانلود چندمسیره";
                             font-size: 22px;
                             font-weight: 700;
                             color: Pal.text;
                             horizontal-alignment: right;
                         }
                         Text {
-                            text: "\u{200F}" + "لینک‌ها رو بذار؛ اول چک می‌شن، بعد یکی‌یکی (یا هر گوشی یه فایل) دانلود می‌شن";
+                            text: "\u{200F}" + "لینک‌ها رو بذار؛ اول چک می‌شن، بعد یکی‌یکی (یا هر منبع یک فایل) دانلود می‌شن";
                             font-size: 12.5px;
                             color: Pal.mute;
                             horizontal-alignment: right;
@@ -1827,12 +1901,12 @@ export component MainWindow inherits Window {
                                         HorizontalLayout {
                                             spacing: 8px;
                                             Segment {
-                                                text: "\u{200F}" + "هر گوشی یه فایل";
+                                                text: "\u{200F}" + "هر منبع یک فایل";
                                                 selected: root.dl-mode == 1;
                                                 clicked => { root.dl-mode-selected(1); }
                                             }
                                             Segment {
-                                                text: "\u{200F}" + "همه‌ی گوشی‌ها روی یه فایل";
+                                                text: "\u{200F}" + "همهٔ منابع روی یک فایل";
                                                 selected: root.dl-mode == 0;
                                                 clicked => { root.dl-mode-selected(0); }
                                             }
@@ -2036,19 +2110,72 @@ export component MainWindow inherits Window {
                     }
 
                     if root.shown == 7 : Page {
-                        Text {
-                            text: "\u{200F}" + "گوشی‌ها";
-                            font-size: 22px;
-                            font-weight: 700;
-                            color: Pal.text;
-                            horizontal-alignment: right;
+                        HorizontalLayout {
+                            height: 36px;
+                            Text {
+                                text: root.connected ? root.total-rate : "—";
+                                color: Pal.lo; font-size: 20px; font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: "تجمیع اینترنت";
+                                font-size: 22px; font-weight: 700; color: Pal.text;
+                                horizontal-alignment: right; vertical-alignment: center;
+                            }
+                        }
+                        profiles := Rectangle {
+                            height: 42px;
+                            border-radius: 21px;
+                            background: Pal.soft;
+                            property <length> cell: (self.width - 8px) / 5;
+                            property <[string]> labels: ["متعادل","دانلود","وب‌گردی","استریم","بازی"];
+                            for label[i] in profiles.labels : Rectangle {
+                                x: 4px + i * profiles.cell;
+                                y: 4px; width: profiles.cell; height: 34px;
+                                accessible-role: button;
+                                accessible-label: label;
+                                accessible-action-default => { root.profile-selected(i); }
+                                border-radius: 17px;
+                                background: profile-ta.pressed ? #00000022
+                                    : profile-ta.has-hover && root.profile != i ? #ff7a1a20 : transparent;
+                                animate background { duration: 130ms; }
+                                Text {
+                                    text: label;
+                                    font-size: 13px; font-weight: 700;
+                                    color: Pal.lo;
+                                    horizontal-alignment: center; vertical-alignment: center;
+                                }
+                                profile-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.profile-selected(i); }
+                                }
+                            }
+                            // Clip dark copies of the labels to the moving highlight.
+                            indicator := Rectangle {
+                                x: 4px + root.profile * profiles.cell;
+                                y: 4px; width: profiles.cell; height: 34px;
+                                border-radius: 17px;
+                                background: Pal.acc;
+                                clip: true;
+                                animate x { duration: 270ms; easing: ease-in-out; }
+                                for label[i] in profiles.labels : Text {
+                                    x: 4px + i * profiles.cell - indicator.x;
+                                    width: profiles.cell;
+                                    text: label;
+                                    font-size: 13px; font-weight: 700;
+                                    color: Pal.on-acc;
+                                    horizontal-alignment: center; vertical-alignment: center;
+                                }
+                            }
                         }
                         Text {
-                            text: "\u{200F}" + "هر گوشی چقدر مصرف کرده، سرعتش چنده و کدوم برنامه ازش استفاده می‌کنه";
-                            font-size: 12.5px;
-                            color: Pal.mute;
+                            text: root.profile == 1 ? "منابع سریع‌تر سهم بیشتری از دانلود و اتصال‌های جدید می‌گیرن"
+                                : root.profile == 2 ? "هر سایت تا حد امکان روی یک مسیر می‌مونه تا آی‌پی تغییر نکنه"
+                                : root.profile == 3 ? "اولویت با سرعت پایدار و تأخیر کمتره"
+                                : root.profile == 4 ? "مسیرهای کم‌تأخیر برای اتصال‌های جدید اولویت دارن"
+                                : "درصدها سهم هدف اتصال‌های جدید و بخش‌های دانلود هستن";
+                            color: Pal.mute; font-size: 12px; wrap: word-wrap;
                             horizontal-alignment: right;
-                            wrap: word-wrap;
                         }
                         Flickable {
                             vertical-stretch: 1;
@@ -2058,12 +2185,45 @@ export component MainWindow inherits Window {
                                 spacing: 10px;
                                 padding-top: 6px;
                                 padding-bottom: 10px;
+                                if root.connected : Rectangle {
+                                    height: 111px;
+                                    background: Pal.card; border-radius: 20px;
+                                    border-color: Pal.line; border-width: 1px;
+                                    VerticalLayout {
+                                        padding: 14px; spacing: 8px;
+                                        HorizontalLayout {
+                                            height: 20px;
+                                            Text { text: root.peak-text; font-size: 11px; color: Pal.mute; }
+                                            Text {
+                                                text: "مجموع دانلود و آپلود  ·  ۶۰ ثانیهٔ اخیر";
+                                                horizontal-alignment: right;
+                                                color: Pal.text; font-size: 12px; font-weight: 700;
+                                            }
+                                        }
+                                        graph := Rectangle {
+                                            vertical-stretch: 1;
+                                            for sample[i] in root.speed-history : Rectangle {
+                                                x: i * (graph.width / 60);
+                                                width: max(1px, graph.width / 60 - 2px);
+                                                height: max(2px, graph.height * sample);
+                                                y: graph.height - self.height;
+                                                border-radius: 3px;
+                                                background: sample > 0 ? @linear-gradient(180deg, Pal.acc, Pal.acc.with-alpha(0.27)) : Pal.dot-off;
+                                                animate height { duration: 320ms; easing: ease-out; }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !root.connected && root.has-direct : Note {
+                                    info: true;
+                                    text: "اینترنت ویندوز با آی‌پی مستقیم و خارج از VPN گوشی استفاده می‌شه. فقط منابع مورد اعتماد رو فعال کن.";
+                                }
                                 if root.phones-note != "" : Note {
                                     text: root.phones-note;
                                     info: true;
                                 }
                                 if root.phones.length == 0 : Text {
-                                    text: "\u{200F}" + "هیچ گوشی‌ای وصل نیست. گوشی رو با کابل وصل کن و USB debugging رو روشن کن";
+                                    text: "\u{200F}" + "منبعی پیدا نشد. شبکهٔ ویندوز یا کابل و مجوز USB گوشی رو بررسی کن";
                                     font-size: 13px;
                                     color: Pal.mute;
                                     horizontal-alignment: center;
@@ -2073,6 +2233,7 @@ export component MainWindow inherits Window {
                                     p: p;
                                     off => { root.phone-off(p.serial); }
                                     on => { root.phone-on(p.serial); }
+                                    setting(n) => { root.source-setting(p.serial,n); }
                                 }
                                 Rectangle { height: 4px; }
                                 Text {
@@ -2083,7 +2244,7 @@ export component MainWindow inherits Window {
                                     horizontal-alignment: right;
                                 }
                                 Text {
-                                    text: "\u{200F}" + "هر برنامه رو می‌تونی به یه گوشی مشخص بفرستی. روی اسم گوشی بزن تا برنامه از همون بره؛ «خودکار» یعنی بین همه پخش بشه";
+                                    text: "\u{200F}" + "هر برنامه رو می‌تونی به یک منبع مشخص بفرستی. روی اسم منبع بزن تا برنامه از همون بره؛ «خودکار» یعنی بین همه پخش بشه";
                                     font-size: 12px;
                                     color: Pal.mute;
                                     horizontal-alignment: right;
@@ -2091,12 +2252,12 @@ export component MainWindow inherits Window {
                                 }
                                 ToggleCard {
                                     title: "دیدن مصرف هر برنامه";
-                                    desc: "با یه گوشی هم از موتور sing-box استفاده می‌شه؛ از اتصال بعدی اعمال می‌شه. با چند گوشی همیشه روشنه";
+                                    desc: "برای دیدن و انتخاب مسیر برنامه‌ها، مصرف هر برنامه رو شناسایی کن";
                                     on: root.app-monitor;
                                     toggled(v) => { root.app-monitor-toggled(v); }
                                 }
-                                if root.connected && root.phone-apps.length == 0 : Text {
-                                    text: "\u{200F}" + "هنوز برنامه‌ای از گوشی‌ها استفاده نکرده، یا این اتصال بدون گزارش برنامه‌ها بالا اومده";
+                                if root.connected && root.app-monitor && root.phone-apps.length == 0 : Text {
+                                    text: "\u{200F}" + "هنوز ترافیکی از برنامه‌ها ثبت نشده";
                                     font-size: 12.5px;
                                     color: Pal.dim;
                                     horizontal-alignment: center;
@@ -2326,6 +2487,10 @@ export component MainWindow inherits Window {
                             enabled: root.recheck-text == "یه بار دیگه چک کن";
                             clicked => { root.recheck-clicked(); }
                         }
+                        if root.gate-kind == "choose" : PrimaryButton {
+                            text: "انتخاب منابع";
+                            clicked => { root.view = 7; root.open-phones(); }
+                        }
                         if root.gate-kind == "no_app" : PrimaryButton {
                             text: "\u{200F}" + root.install-text;
                             enabled: !root.busy;
@@ -2412,7 +2577,7 @@ export component MainWindow inherits Window {
                     }
                     ToggleCard {
                         title: "ثابت ماندن آیپی هر سایت";
-                        desc: "با چند گوشی: هر سایت همیشه از یه گوشی بره (برای ورود به حساب‌ها بهتره)؛ خاموشش کنی سرعت بیشتر پخش می‌شه";
+                        desc: "برای پایدار موندن ورود به حساب‌ها، هر سایت از یک منبع ثابت استفاده کنه";
                         on: root.pool-sticky;
                         toggled(v) => { root.sticky-toggled(v); }
                     }

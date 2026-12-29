@@ -423,7 +423,7 @@ pub fn check(url: &str, ports: &[u16]) -> Check {
         return bad("لینک باید با http یا https شروع بشه و فاصله نداشته باشه");
     }
     if ports.is_empty() {
-        return bad("گوشی‌ای وصل نیست");
+        return bad("منبع فعالی پیدا نشد");
     }
     let dup = JOBS
         .lock()
@@ -457,11 +457,11 @@ pub fn check(url: &str, ports: &[u16]) -> Check {
     let (warn, message) = if p.html {
         (true, "این لینک شبیه یه صفحه‌ی وبه، نه خودِ فایل؛ مطمئن باش لینک مستقیم دانلوده".to_string())
     } else if p.total == 0 {
-        (true, "حجم فایل معلوم نیست، ولی دانلود می‌شه (فقط با یه گوشی)".to_string())
+        (true, "حجم فایل معلوم نیست، ولی دانلود می‌شه (فقط با یک منبع)".to_string())
     } else if !p.ranges {
-        (true, "سرور دانلود تکه‌تکه رو قبول نمی‌کنه؛ فقط با یه گوشی دانلود می‌شه".to_string())
+        (true, "سرور دانلود تکه‌تکه رو قبول نمی‌کنه؛ فقط با یک منبع دانلود می‌شه".to_string())
     } else if p.total >= MIN_SPLIT {
-        (false, "درسته؛ همه‌ی گوشی‌ها می‌تونن با هم دانلودش کنن".to_string())
+        (false, "درسته؛ همهٔ منابع می‌تونن با هم دانلودش کنن".to_string())
     } else {
         (false, "درسته؛ فایل کوچیکه".to_string())
     };
@@ -547,11 +547,19 @@ pub fn schedule(phones: &[(String, u16)], mode: u8) {
 
 /// Start a download now through the given phones.
 pub fn start_job(job: &Arc<Job>, phones: Vec<(String, u16)>) {
-    if job.state.compare_exchange(QUEUED, STARTING, Ordering::SeqCst, Ordering::SeqCst).is_err() { return; }
-    let list: Vec<Phone> = phones.into_iter().map(|(name, port)| Phone { name, port, bytes: AtomicU64::new(0) }).collect();
+    start_on(job, phones, crate::current_pool());
+}
+
+// Keep the exact route set that owned the ports when the job was dispatched.
+fn start_on(job: &Arc<Job>, phones: Vec<(String, u16)>, pool: Option<Arc<crate::pool::Pool>>) {
+    if job.state.compare_exchange(QUEUED, STARTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    let list: Vec<Phone> =
+        phones.into_iter().map(|(name, port)| Phone { name, port, bytes: AtomicU64::new(0) }).collect();
     *job.phones.lock().unwrap() = Arc::new(list);
     let j = job.clone();
-    std::thread::spawn(move || run(j));
+    std::thread::spawn(move || run(j, pool));
 }
 
 /// Pause: what is downloaded stays, the phones are free for the next one.
@@ -724,11 +732,11 @@ pub fn save_if_dirty() {
 // one download
 // ---------------------------------------------------------------------------------------------
 
-fn run(job: Arc<Job>) {
+fn run(job: Arc<Job>, pool: Option<Arc<crate::pool::Pool>>) {
     let phones = job.phones.lock().unwrap().clone();
     let url = job.url.trim().to_string();
     if phones.is_empty() {
-        job.fail("گوشی‌ای وصل نیست");
+        job.fail("منبع فعالی پیدا نشد");
         return;
     }
     let ports: Vec<u16> = phones.iter().map(|p| p.port).collect();
@@ -801,7 +809,7 @@ fn run(job: Arc<Job>) {
     };
     job.state.store(RUNNING, Ordering::SeqCst);
     let split = !meta.done_chunks.is_empty();
-    let result = if split { download_split(&job, &phones, &meta, file) } else { download_single(&job, &phones, &meta.final_url, file) };
+    let result = if split { download_split(&job, &phones, &meta, file, pool.as_deref()) } else { download_single(&job, &phones, &meta.final_url, file) };
     let final_path = job.path.lock().unwrap().clone();
     match result {
         Ok(()) if job.cancel.load(Ordering::SeqCst) => {
@@ -881,8 +889,14 @@ fn download_single(job: &Arc<Job>, phones: &Arc<Vec<Phone>>, url: &str, mut file
     Err(last)
 }
 
-/// Pieces that are still missing; every phone keeps `PER_PHONE` connections busy taking the next one.
-fn download_split(job: &Arc<Job>, phones: &Arc<Vec<Phone>>, meta: &Meta, file: std::fs::File) -> Result<(), String> {
+/// Schedule missing pieces across eligible paths, using a bounded group of workers.
+fn download_split(
+    job: &Arc<Job>,
+    phones: &Arc<Vec<Phone>>,
+    meta: &Meta,
+    file: std::fs::File,
+    pool: Option<&crate::pool::Pool>,
+) -> Result<(), String> {
     let total = job.total.load(Ordering::SeqCst);
     let chunk = meta.chunk.max(1);
     let mut queue: VecDeque<(usize, u64, u64, u32)> = VecDeque::new(); // index, from, to (inclusive), attempts
@@ -901,57 +915,110 @@ fn download_split(job: &Arc<Job>, phones: &Arc<Vec<Phone>>, meta: &Meta, file: s
         pending: VecDeque<(usize, u64, u64, u32)>,
         remaining: usize,
         fatal: Option<String>,
+        rotation: crate::links::Rotation,
+        inflight: Vec<usize>,
+        errors: Vec<usize>,
+        waiting_since: Option<std::time::Instant>,
     }
-    // An empty queue does not mean success while another phone is still fetching a piece.
-    // Keep idle workers available until every piece succeeds or the job stops.
-    let work = Mutex::new(Work { remaining: queue.len(), pending: queue, fatal: None });
+    // Select the route for each piece, not once per worker. A blocked or slow
+    // connection cannot hold up the rest of the queue. Retry only unfinished pieces.
+    let paths: Vec<_> = phones
+        .iter()
+        .map(|ph| pool.as_ref()?.list().into_iter().find(|b| b.meter.lane.load(Ordering::Relaxed) == ph.port))
+        .collect();
+    let agents: Vec<_> = phones.iter().map(|ph| agent(ph.port)).collect();
+    let workers = (PER_PHONE * phones.len()).min(queue.len()).min(crate::links::capacity());
+    let work = Mutex::new(Work {
+        remaining: queue.len(),
+        pending: queue,
+        fatal: None,
+        waiting_since: None,
+        rotation: Default::default(),
+        inflight: vec![0; phones.len()],
+        errors: vec![0; phones.len()],
+    });
     let changed = std::sync::Condvar::new();
     let file = Mutex::new(file);
     let url = meta.final_url.as_str();
 
     std::thread::scope(|sc| {
-        for (pi, ph) in phones.iter().enumerate() {
-            for _ in 0..PER_PHONE {
-                let (work, file, changed) = (&work, &file, &changed);
-                sc.spawn(move || {
-                    let Some(a) = agent(ph.port) else { return };
-                    let mut failures = 0;
-                    loop {
-                        let (ci, from, to, attempts) = {
-                            let mut w = work.lock().unwrap();
-                            loop {
-                                if job.stop_requested() || w.fatal.is_some() || w.remaining == 0 { return; }
-                                if let Some(piece) = w.pending.pop_front() { break piece; }
-                                w = changed.wait(w).unwrap();
-                            }
-                        };
-                        let result = fetch_piece(&a, url, from, to, file, job, phones, pi);
+        for _ in 0..workers {
+            sc.spawn(|| {
+                loop {
+                    let (pi, (ci, from, to, attempts)) = {
                         let mut w = work.lock().unwrap();
-                        match result {
-                            Ok(()) => {
-                                failures = 0;
-                                job.meta.lock().unwrap().done_chunks[ci] = true;
-                                w.remaining -= 1;
+                        loop {
+                            if job.stop_requested() || w.fatal.is_some() || w.remaining == 0 {
+                                return;
                             }
-                            Err(_) if job.stop_requested() => {}
-                            Err(e) if e == "norange" => {
-                                w.fatal = Some("بازه‌ی فایل در پاسخ سرور درست نیست".into());
+                            if !w.pending.is_empty() {
+                                let mode = pool.as_ref().map_or(0, |p| p.profile.load(Ordering::Relaxed));
+                                let weights: Vec<_> = paths
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, b)| {
+                                        if agents[i].is_none() || w.errors[i] >= 3 || w.inflight[i] >= PER_PHONE * 2 {
+                                            return 0.0;
+                                        }
+                                        let score = match b {
+                                            Some(b) if b.usable() => b.meter.score(mode),
+                                            Some(_) => 0.0,
+                                            None if pool.is_none() => 1.0,
+                                            None => 0.0,
+                                        };
+                                        score / (1 + w.errors[i] * 10) as f64
+                                    })
+                                    .collect();
+                                if let Some(pi) = w.rotation.next(&weights) {
+                                    w.waiting_since = None;
+                                    w.inflight[pi] += 1;
+                                    break (pi, w.pending.pop_front().unwrap());
+                                }
+                                if w.inflight.iter().all(|n| *n == 0) {
+                                    // Allow a momentary outage to recover. If every source
+                                    // hits a quota or stays absent, retain the completed chunks.
+                                    if paths.iter().flatten().all(|b| !b.usable()) && pool.is_some() {
+                                        let elapsed =
+                                            w.waiting_since.get_or_insert_with(std::time::Instant::now).elapsed();
+                                        if elapsed < Duration::from_secs(60)
+                                            && paths
+                                                .iter()
+                                                .flatten()
+                                                .any(|b| !b.meter.exhausted() && b.enabled.load(Ordering::Relaxed))
+                                        {
+                                            w.errors.fill(0);
+                                            w = changed.wait_timeout(w, Duration::from_millis(500)).unwrap().0;
+                                            continue;
+                                        }
+                                        job.pause.store(true, Ordering::SeqCst);
+                                    }
+                                    w.fatal = Some("مسیر فعالی باقی نموند. بعد از اتصال دوباره تلاش کن".into());
+                                    changed.notify_all();
+                                    return;
+                                }
                             }
-                            Err(e) if attempts + 1 >= 8 => {
-                                w.fatal = Some(format!("یه تکه از فایل بعد از چند بار تلاش دانلود نشد: {e}"));
-                            }
-                            Err(_) => {
-                                w.pending.push_back((ci, from, to, attempts + 1));
-                                failures += 1;
-                            }
+                            w = changed.wait(w).unwrap();
                         }
-                        changed.notify_all();
-                        if job.stop_requested() || w.fatal.is_some() || failures >= 4 { return; }
-                        drop(w);
-                        if failures > 0 { std::thread::sleep(Duration::from_millis(700)); }
+                    };
+                    let result = fetch_piece(agents[pi].as_ref().unwrap(), url, from, to, &file, job, phones, pi);
+                    let mut w = work.lock().unwrap();
+                    w.inflight[pi] -= 1;
+                    match result {
+                        Ok(()) => {
+                            w.errors[pi] = 0;
+                            job.meta.lock().unwrap().done_chunks[ci] = true;
+                            w.remaining -= 1;
+                        }
+                        Err(_) if job.stop_requested() => {}
+                        Err(e) if attempts >= 7 => w.fatal = Some(format!("دانلود این بخش ممکن نبود {e}")),
+                        Err(e) => {
+                            w.pending.push_back((ci, from, to, attempts + 1));
+                            w.errors[pi] += if e == "norange" { 3 } else { 1 };
+                        }
                     }
-                });
-            }
+                    changed.notify_all();
+                }
+            });
         }
     });
 
@@ -962,7 +1029,7 @@ fn download_split(job: &Arc<Job>, phones: &Arc<Vec<Phone>>, meta: &Meta, file: s
         return Err(e);
     }
     if job.meta.lock().unwrap().done_chunks.iter().any(|d| !*d) {
-        return Err("همه‌ی گوشی‌ها بین راه خطا دادن؛ دوباره امتحان کن".into());
+        return Err("همهٔ منابع بین راه خطا دادن؛ دوباره امتحان کن".into());
     }
     Ok(())
 }
@@ -1202,6 +1269,58 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         panic!("download did not finish");
+    }
+
+    #[test]
+    fn mixed_four_phones_and_local_interface_reconstruct_the_file() {
+        use crate::pool::{Backend, Pool};
+        let dir = std::env::temp_dir().join(format!("sn-mixed-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Downloads")).unwrap();
+        std::env::set_var("USERPROFILE", &dir);
+        std::env::set_var("HOME", &dir);
+        let mut inputs: Vec<_> = (0..4)
+            .map(|i| Backend::new(&format!("p{i}"), "usb", fake_phone(Arc::new(AtomicU64::new(0))), 0, false))
+            .collect();
+        let nic = Backend::new("win:local", "local", 0, 0, false);
+        *nic.adapter.lock().unwrap() = Some(crate::native::Adapter { index: 0, ip: std::net::Ipv4Addr::LOCALHOST });
+        inputs.push(nic);
+        let p = Pool::new(inputs, false);
+        let relay = crate::relay::Relay::start(0, p.clone()).unwrap();
+        let routes: Vec<(String, u16)> = p
+            .list()
+            .iter()
+            .map(|b| {
+                relay.add_lane(b).unwrap();
+                (b.serial.clone(), b.meter.lane.load(Ordering::Relaxed))
+            })
+            .collect();
+        let data = Arc::new(sample(12 * 1024 * 1024 + 77));
+        let web = fake_server(data.clone(), true, Arc::new(AtomicUsize::new(0)));
+        let url = format!("http://127.0.0.1:{web}/mixed.bin");
+        let chk = check(&url, &[routes[0].1]);
+        assert!(chk.ok);
+        let job = add(&url, &chk);
+        start_on(&job, routes.clone(), Some(p.clone()));
+        wait(&job);
+        assert_eq!(job.state.load(Ordering::SeqCst), DONE, "{}", job.error.lock().unwrap());
+        assert!(std::fs::read(job.path.lock().unwrap().clone()).unwrap() == *data);
+        for b in p.list() {
+            assert!(b.meter.down.load(Ordering::Relaxed) > 500000, "{}", b.serial);
+        }
+        // The PC adapter has almost no quota left. Its unfinished pieces must
+        // move to USB, including when they were already in flight.
+        let local = p.get("win:local").unwrap();
+        local.meter.used.store(0, Ordering::Relaxed);
+        local.meter.configure(&crate::settings::Source { cap_mb: 1, ..Default::default() });
+        let url = format!("http://127.0.0.1:{web}/capped.bin");
+        let chk = check(&url, &[routes[0].1]);
+        let job = add(&url, &chk);
+        start_on(&job, routes, Some(p.clone()));
+        wait(&job);
+        assert!(local.meter.exhausted());
+        assert_eq!(p.alive_count(), 4);
+        assert_eq!(job.state.load(Ordering::SeqCst), DONE, "{}", job.error.lock().unwrap());
+        assert!(std::fs::read(job.path.lock().unwrap().clone()).unwrap() == *data);
     }
 
     #[test]
